@@ -59,7 +59,6 @@ target/
 !.env.example
 
 # Database
-*.db
 *.rdb
 
 # IDE
