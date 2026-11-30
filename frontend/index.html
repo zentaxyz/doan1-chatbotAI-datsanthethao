@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SportAI — Trợ Lý Đặt Sân Thể Thao</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+
+  <!-- SIDEBAR TRÁI -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="10"/>
+          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+          <path d="M2 12h20"/>
+        </svg>
+      </div>
+      <div>
+        <h1>SportAI</h1>
+        <span class="status-badge"><i class="dot"></i> Local AI Online</span>
+      </div>
+    </div>
+
+    <button class="new-chat-btn" onclick="clearChat()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <line x1="12" y1="5" x2="12" y2="19"/>
+        <line x1="5" y1="12" x2="19" y2="12"/>
+      </svg>
+      Cuộc trò chuyện mới
+    </button>
+
+    <div class="sidebar-section-title">KHÁM PHÁ CÁC LOẠI SÂN</div>
+
+    <div class="venue-list">
+      <!-- Thẻ Sân Bóng Đá -->
+      <div class="venue-card" onclick="sendQuickQuestion('Cho tôi xem thông tin, giá thuê và khung giờ trống của sân bóng đá mini 5 người?')">
+        <img
+          src="https://images.unsplash.com/photo-1529900748604-07564a03e7a6?auto=format&fit=crop&w=400&q=80"
+          alt="Sân bóng đá cỏ nhân tạo"
+        />
+        <div class="venue-overlay">
+          <span class="venue-tag">Phổ biến</span>
+          <h3>Sân Bóng Đá 5 & 7</h3>
+          <p>Cỏ nhân tạo chuẩn FIFA • Có đèn LED</p>
+        </div>
+      </div>
+
+      <!-- Thẻ Sân Cầu Lông -->
+      <div class="venue-card" onclick="sendQuickQuestion('Sân cầu lông trong nhà hiện có những khung giờ nào trống và giá bao nhiêu?')">
+        <img
+          src="https://images.unsplash.com/photo-1626224583764-f87db24ac4ea?auto=format&fit=crop&w=400&q=80"
+          alt="Sân cầu lông"
+        />
+        <div class="venue-overlay">
+          <span class="venue-tag tag-blue">Trong nhà</span>
+          <h3>Sân Cầu Lông</h3>
+          <p>Thảm PVC chống trượt • Thoáng mát</p>
+        </div>
+      </div>
+
+      <!-- Thẻ Sân Pickleball -->
+      <div class="venue-card" onclick="sendQuickQuestion('Tư vấn giúp tôi giá sân Pickleball và dịch vụ thuê vợt?')">
+        <img
+          src="https://images.unsplash.com/photo-1554068865-24cecd4e34b8?auto=format&fit=crop&w=400&q=80"
+          alt="Sân Pickleball và Tennis"
+        />
+        <div class="venue-overlay">
+          <span class="venue-tag tag-amber">Mới mở</span>
+          <h3>Sân Pickleball</h3>
+          <p>Mặt sân Acrylic • Có cho thuê vợt</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <div class="info-item">🕒 Mở cửa: 05:30 – 23:00</div>
+      <div class="info-item">📍 Khu liên hợp Thể thao</div>
+    </div>
+  </aside>
+
+  <!-- KHUNG CHAT CHÍNH -->
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" onclick="toggleSidebar()" title="Đóng/mở thanh bên">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="3" y1="6" x2="21" y2="6"/>
+            <line x1="3" y1="12" x2="15" y2="12"/>
+            <line x1="3" y1="18" x2="21" y2="18"/>
+          </svg>
+        </button>
+        <div>
+          <h2>Trợ Lý Tư Vấn Đặt Sân</h2>
+          <p>Hỏi đáp giá sân, lịch trống & nội quy tức thì</p>
+        </div>
+      </div>
+      <button class="reset-btn" onclick="clearChat()">Làm mới</button>
+    </header>
+
+    <!-- KHU VỰC HIỂN THỊ TIN NHẮN -->
+    <section class="chat-wrapper" id="chatBox">
+      <!-- Banner chào mừng có ảnh nền -->
+      <div class="welcome-banner" id="welcomeBanner">
+        <div class="banner-content">
+          <span class="banner-pill">⚡ Hỗ trợ 24/7 bằng AI Local</span>
+          <h1>Tìm sân thể thao trống trong vài giây</h1>
+          <p>Hỏi tôi về bảng giá giờ vàng, lịch sân trống hôm nay, dịch vụ thuê bóng/vợt hoặc chính sách đổi lịch khi trời mưa.</p>
+          <div class="quick-chips">
+            <button onclick="sendQuickQuestion('Bảng giá sân bóng đá 5 người khung giờ tối là bao nhiêu?')">⚽ Giá sân bóng tối nay</button>
+            <button onclick="sendQuickQuestion('Tối nay từ 19h đến 21h còn sân cầu lông nào trống không?')">🏸 Kiểm tra lịch cầu lông</button>
+            <button onclick="sendQuickQuestion('Quy định đặt cọc và hủy sân khi trời mưa như thế nào?')">📋 Chính sách đặt cọc</button>
+            <button onclick="sendQuickQuestion('Sân có cho thuê giày, vợt và bán nước uống không?')">🥤 Dịch vụ đi kèm</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="timestamp" id="initTime"></div>
+
+      <div class="message-row assistant">
+        <div class="avatar bot-avatar">AI</div>
+        <div class="bubble">Chào bạn! Tôi là trợ lý ảo <strong>SportAI</strong>. Bạn đang muốn tìm sân bóng đá, cầu lông hay pickleball cho khung giờ nào?</div>
+      </div>
+    </section>
+
+    <!-- THANH NHẬP TIN NHẮN -->
+    <div class="input-container">
+      <form class="input-form" onsubmit="sendMessage(event)">
+        <input
+          id="userInput"
+          type="text"
+          placeholder="Nhập câu hỏi của bạn... (VD: Sân 5 người tối thứ 7 giá bao nhiêu?)"
+          autocomplete="off"
+        />
+        <button id="sendBtn" class="send-btn" type="submit" title="Gửi tin nhắn">
+          <span>Gửi</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <line x1="22" y1="2" x2="11" y2="13"/>
+            <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+          </svg>
+        </button>
+      </form>
+      <div class="input-hint">Nhấn <strong>Enter</strong> để gửi • Dữ liệu tư vấn bởi Local LLM</div>
+    </div>
+  </main>
+
+  <script src="/static/script.js"></script>
+</body>
+</html>
