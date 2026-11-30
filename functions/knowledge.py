@@ -59,7 +59,10 @@ class E5Embedding(BaseEmbedding):
             embed_batch_size=batch_size,
             **kwargs,
         )
-        self._model = SentenceTransformer(str(model_path))
+        self._model = SentenceTransformer(
+            str(model_path),
+            local_files_only=True,
+        )
         self._batch_size = batch_size
         self._query_prefix = query_prefix
         self._passage_prefix = passage_prefix
