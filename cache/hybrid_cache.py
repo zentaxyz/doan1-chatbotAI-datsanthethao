@@ -1,0 +1,753 @@
+"""Two-tier Hybrid Response Cache (L1 Exact + L2 Redis 8 Vector Semantic)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import struct
+import threading
+import time
+import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import redis
+
+from .config import CacheConfig, load_cache_config
+
+logger = logging.getLogger(__name__)
+
+HitType = Literal["exact", "semantic", "miss"]
+
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_TRAILING_PUNCT_RE = re.compile(r"[\s?!.,]+$")
+_SCAN_BATCH_SIZE = 200
+
+_CHU_SAN_RE = re.compile(
+    r"(?:\bchủ sân\b|\bđối soát\b|\bhoa hồng\b|\bniêm yết\b|\bkhóa khung giờ\b)",
+    re.IGNORECASE,
+)
+_KHACH_HANG_RE = re.compile(
+    r"(?:\bkhách hàng\b|\bngười chơi\b|\bkhách đặt\b)",
+    re.IGNORECASE,
+)
+
+
+def normalize_query(query: str) -> str:
+    """Normalize a user query for L1 exact lookup and consistent hashing.
+
+    Steps: Unicode NFC -> strip + lowercase -> collapse whitespace ->
+    strip trailing ``? ! . ,`` punctuation.
+    """
+    text = unicodedata.normalize("NFC", str(query or "")).strip().lower()
+    text = _MULTI_SPACE_RE.sub(" ", text)
+    text = _TRAILING_PUNCT_RE.sub("", text)
+    return text
+
+
+def detect_query_audience(normalized_query: str) -> str:
+    """Infer audience tag (``chu_san`` | ``khach_hang`` | ``chung``) to prevent L2 cross-audience hits."""
+    has_owner = bool(_CHU_SAN_RE.search(normalized_query))
+    has_customer = bool(_KHACH_HANG_RE.search(normalized_query))
+    if has_owner and not has_customer:
+        return "chu_san"
+    if has_customer and not has_owner:
+        return "khach_hang"
+    return "chung"
+
+
+def _query_hash(normalized_query: str) -> str:
+    return hashlib.sha256(normalized_query.encode("utf-8")).hexdigest()[:16]
+
+
+def _pack_float32(vector: Sequence[float]) -> bytes:
+    return struct.pack(f"<{len(vector)}f", *(float(x) for x in vector))
+
+
+def _decode_str(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return "" if value is None else str(value)
+
+
+def _parse_sources(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(item) for item in raw if str(item).strip()]
+    text = _decode_str(raw).strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed if str(item).strip()]
+    except json.JSONDecodeError:
+        pass
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _parse_ft_search_top1(response: Any) -> tuple[str | None, dict[str, str]] | None:
+    """Parse top-1 ``(doc_key, fields)`` from Redis ``FT.SEARCH`` (supports RESP2 and RESP3)."""
+    if not response:
+        return None
+
+    # RESP3 dict format: {b"total_results": 1, b"results": [{b"id": ..., b"extra_attributes": {...}}]}
+    if isinstance(response, dict):
+        results = response.get(b"results") or response.get("results") or []
+        if not results:
+            return None
+        first = results[0]
+        doc_key = _decode_str(first.get(b"id") or first.get("id") or "") or None
+        attrs = first.get(b"extra_attributes") or first.get("extra_attributes") or {}
+        if isinstance(attrs, dict):
+            return doc_key, {_decode_str(k): _decode_str(v) for k, v in attrs.items()}
+        return None
+
+    # RESP2 list format: [total_count, doc_key, [field1, val1, field2, val2, ...]]
+    if isinstance(response, (list, tuple)):
+        if len(response) < 3 or int(response[0]) < 1:
+            return None
+        doc_key = _decode_str(response[1]) or None
+        raw_fields = response[2]
+        if isinstance(raw_fields, dict):
+            return doc_key, {_decode_str(k): _decode_str(v) for k, v in raw_fields.items()}
+        if isinstance(raw_fields, (list, tuple)):
+            parsed: dict[str, str] = {}
+            for i in range(0, len(raw_fields) - 1, 2):
+                parsed[_decode_str(raw_fields[i])] = _decode_str(raw_fields[i + 1])
+            return (doc_key, parsed) if parsed else None
+    return None
+
+
+def _extract_ft_info_fields(info: Any) -> set[str]:
+    """Extract indexed attribute names from ``FT.INFO`` (supports RESP3 dict & RESP2 list)."""
+    raw_attrs: Any = None
+    if isinstance(info, dict):
+        raw_attrs = info.get(b"attributes") or info.get("attributes")
+    elif isinstance(info, (list, tuple)):
+        for i in range(0, len(info) - 1, 2):
+            if _decode_str(info[i]) == "attributes":
+                raw_attrs = info[i + 1]
+                break
+
+    if not isinstance(raw_attrs, (list, tuple)):
+        return set()
+
+    fields: set[str] = set()
+    for entry in raw_attrs:
+        if isinstance(entry, dict):
+            for key in (b"identifier", "identifier", b"attribute", "attribute"):
+                if key in entry:
+                    val = _decode_str(entry[key]).strip()
+                    if val:
+                        fields.add(val)
+        elif isinstance(entry, (list, tuple)):
+            for i in range(0, len(entry) - 1, 2):
+                k = _decode_str(entry[i])
+                if k in ("identifier", "attribute"):
+                    val = _decode_str(entry[i + 1]).strip()
+                    if val:
+                        fields.add(val)
+    return fields
+
+
+def _ft_info_has_fields(info: Any, required: set[str]) -> bool:
+    """Check whether an existing RediSearch index already includes ``required`` attributes."""
+    found = _extract_ft_info_fields(info)
+    return required.issubset(found)
+
+
+@dataclass(frozen=True)
+class CacheLookupResult:
+    """Outcome of a Hybrid Response Cache lookup."""
+
+    hit: bool
+    hit_type: HitType
+    answer: str | None = None
+    sources: list[str] = field(default_factory=list)
+    similarity: float | None = None
+    latency_ms: float = 0.0
+    matched_query: str | None = None
+    query_vector_bytes: bytes | None = field(default=None, repr=False)
+
+
+class HybridResponseCache:
+    """Two-tier Redis 8 response cache for static RAG answers.
+
+    - **L1 Exact:** Normalized query -> versioned SHA-256 key -> JSON value with TTL.
+    - **L2 Semantic:** Redis 8 HNSW Vector Search (``FLOAT32``, ``DIM 384``, ``COSINE``)
+      with ``version`` + ``audience`` TAG pre-filtering, reusing the process-wide ONNX
+      ``intfloat/multilingual-e5-small`` embedder.
+    - **Resilience:** Circuit breaker on connection/timeout errors + graceful fallback.
+    """
+
+    def __init__(
+        self,
+        config: CacheConfig | None = None,
+        *,
+        redis_client: redis.Redis | None = None,
+        embedder: Any | None = None,
+    ) -> None:
+        self.config = config or load_cache_config()
+        self._client = redis_client or self._build_client(self.config)
+        self._embedder = embedder
+        self._index_lock = threading.Lock()
+        self._index_ready = False
+        self._semantic_degraded = False
+
+        # Circuit breaker state (monotonic timestamp)
+        self._circuit_lock = threading.Lock()
+        self._circuit_open_until: float = 0.0
+
+        # Thread-safe observability counters
+        self._stats_lock = threading.Lock()
+        self._stats: dict[str, Any] = {
+            "exact_hits": 0,
+            "semantic_hits": 0,
+            "misses": 0,
+            "writes": 0,
+            "errors": 0,
+            "circuit_skips": 0,
+            "invalidations": 0,
+            "total_lookup_ms": 0.0,
+        }
+
+    @staticmethod
+    def _build_client(cfg: CacheConfig) -> redis.Redis:
+        return redis.Redis(
+            host=cfg.redis_host,
+            port=cfg.redis_port,
+            db=cfg.redis_db,
+            username=cfg.redis_username,
+            password=cfg.redis_password,
+            ssl=cfg.redis_ssl,
+            max_connections=cfg.redis_max_connections,
+            health_check_interval=30,
+            client_name=cfg.redis_client_name,
+            socket_connect_timeout=cfg.socket_timeout,
+            socket_timeout=cfg.socket_timeout,
+            decode_responses=False,
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self.config.enabled
+
+    @property
+    def semantic_enabled(self) -> bool:
+        return self.config.enabled and self.config.semantic_enabled and not self._semantic_degraded
+
+    @property
+    def circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    def _inc_stat(self, key: str, delta: int | float = 1) -> None:
+        with self._stats_lock:
+            self._stats[key] = self._stats.get(key, 0) + delta
+
+    def get_cache_stats(self) -> dict[str, Any]:
+        """Return live cache metrics and health state (suitable for ``/health`` or ``/metrics``)."""
+        with self._stats_lock:
+            snap = dict(self._stats)
+        exact_hits = int(snap["exact_hits"])
+        semantic_hits = int(snap["semantic_hits"])
+        misses = int(snap["misses"])
+        total_lookups = exact_hits + semantic_hits + misses
+        hit_rate = ((exact_hits + semantic_hits) / total_lookups) if total_lookups else 0.0
+        avg_lookup_ms = (
+            float(snap["total_lookup_ms"]) / total_lookups if total_lookups else 0.0
+        )
+        return {
+            "enabled": self.enabled,
+            "semantic_enabled": self.semantic_enabled,
+            "semantic_degraded": self._semantic_degraded,
+            "circuit_open": self.circuit_open,
+            "version_tag": self.config.version_tag,
+            "exact_hits": exact_hits,
+            "semantic_hits": semantic_hits,
+            "misses": misses,
+            "total_lookups": total_lookups,
+            "hit_rate": round(hit_rate, 4),
+            "avg_lookup_ms": round(avg_lookup_ms, 2),
+            "writes": int(snap["writes"]),
+            "errors": int(snap["errors"]),
+            "circuit_skips": int(snap["circuit_skips"]),
+            "invalidations": int(snap["invalidations"]),
+        }
+
+    def reset_circuit(self) -> None:
+        """Manually close the circuit breaker (useful in tests or recovery hooks)."""
+        with self._circuit_lock:
+            self._circuit_open_until = 0.0
+
+    def _handle_redis_error(self, op: str, exc: redis.RedisError) -> None:
+        self._inc_stat("errors")
+        if isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
+            cooldown = self.config.circuit_cooldown_seconds
+            if cooldown > 0:
+                now = time.monotonic()
+                with self._circuit_lock:
+                    was_open = now < self._circuit_open_until
+                    self._circuit_open_until = now + cooldown
+                if not was_open:
+                    logger.warning(
+                        "Redis %s failed (%s); opening cache circuit breaker for %.0fs.",
+                        op,
+                        exc,
+                        cooldown,
+                    )
+                return
+        logger.warning("Redis %s failed: %s", op, exc)
+
+    def _exact_key(self, normalized: str) -> str:
+        return f"{self.config.exact_prefix}{self.config.version_tag}:{_query_hash(normalized)}"
+
+    def _semantic_key(self, normalized: str) -> str:
+        return f"{self.config.semantic_prefix}{self.config.version_tag}:{_query_hash(normalized)}"
+
+    def _get_embedder(self) -> Any:
+        """Lazily reuse the existing ONNX E5 singleton (never loads a second model copy)."""
+        if self._embedder is None:
+            from functions.knowledge.models.embedding import get_embedder
+
+            self._embedder = get_embedder()
+        return self._embedder
+
+    def _embed_query_bytes(self, text: str) -> bytes | None:
+        try:
+            vec = self._get_embedder().embed_query(text)
+        except Exception as exc:
+            logger.warning("Hybrid cache embedding failed; skipping L2: %s", exc)
+            return None
+        if len(vec) != self.config.embedding_dim:
+            logger.warning(
+                "Hybrid cache expected %d-dim vector, got %d; skipping L2",
+                self.config.embedding_dim,
+                len(vec),
+            )
+            return None
+        return _pack_float32(vec)
+
+    def _ensure_semantic_index(self) -> bool:
+        """Create Redis 8 HNSW vector index if absent; degrade to L1-only if unsupported."""
+        if not self.semantic_enabled or self.circuit_open:
+            return False
+        if self._index_ready:
+            return True
+
+        with self._index_lock:
+            if self._index_ready:
+                return True
+            if self._semantic_degraded:
+                return False
+
+            if self.config.redis_db != 0:
+                self._semantic_degraded = True
+                logger.warning(
+                    "Redis 8 Vector Search requires DB 0 (configured redis_db=%d); "
+                    "degrading semantic cache to L1-only.",
+                    self.config.redis_db,
+                )
+                return False
+
+            idx = self.config.semantic_index_name
+            try:
+                info = self._client.execute_command("FT.INFO", idx)
+                if _ft_info_has_fields(info, {"audience", "version", "embedding"}):
+                    self._index_ready = True
+                    return True
+                # Existing legacy index lacks audience/version TAG fields -> recreate schema (keep keys)
+                logger.info("Upgrading Redis semantic index '%s' schema with audience/version TAGs.", idx)
+                self._client.execute_command("FT.DROPINDEX", idx)
+            except redis.ResponseError as exc:
+                msg = str(exc).lower()
+                if "unknown command" in msg:
+                    self._semantic_degraded = True
+                    logger.warning(
+                        "Redis Search module unavailable (%s); degrading cache to L1-only.",
+                        exc,
+                    )
+                    return False
+                # Index does not exist yet -> create it below
+            except redis.RedisError as exc:
+                self._handle_redis_error(f"FT.INFO({idx})", exc)
+                return False
+
+            try:
+                self._client.execute_command(
+                    "FT.CREATE",
+                    idx,
+                    "ON",
+                    "HASH",
+                    "PREFIX",
+                    "1",
+                    self.config.semantic_prefix,
+                    "SCHEMA",
+                    "query",
+                    "TEXT",
+                    "NOINDEX",
+                    "answer",
+                    "TEXT",
+                    "NOINDEX",
+                    "sources",
+                    "TEXT",
+                    "NOINDEX",
+                    "audience",
+                    "TAG",
+                    "version",
+                    "TAG",
+                    "created_at",
+                    "NUMERIC",
+                    "NOINDEX",
+                    "embedding",
+                    "VECTOR",
+                    "HNSW",
+                    "6",
+                    "TYPE",
+                    "FLOAT32",
+                    "DIM",
+                    str(self.config.embedding_dim),
+                    "DISTANCE_METRIC",
+                    "COSINE",
+                )
+                self._index_ready = True
+                logger.info(
+                    "Created Redis semantic cache index '%s' (prefix=%s, dim=%d)",
+                    idx,
+                    self.config.semantic_prefix,
+                    self.config.embedding_dim,
+                )
+                return True
+            except redis.ResponseError as exc:
+                msg = str(exc).lower()
+                if "index already exists" in msg:
+                    self._index_ready = True
+                    return True
+                self._semantic_degraded = True
+                logger.warning(
+                    "Cannot create Redis semantic index '%s' (%s); degrading cache to L1-only.",
+                    idx,
+                    exc,
+                )
+                return False
+            except redis.RedisError as exc:
+                self._handle_redis_error(f"FT.CREATE({idx})", exc)
+                return False
+
+    def _refresh_ttl(self, key: str) -> None:
+        if not self.config.sliding_ttl:
+            return
+        try:
+            self._client.expire(key, self.config.ttl_seconds)
+        except redis.RedisError:
+            pass
+
+    def _set_exact(
+        self, exact_key: str, query: str, answer: str, sources: Sequence[str]
+    ) -> bool:
+        payload = json.dumps(
+            {
+                "query": query,
+                "answer": answer,
+                "sources": list(sources),
+                "created_at": time.time(),
+            },
+            ensure_ascii=False,
+        )
+        try:
+            self._client.set(
+                exact_key,
+                payload.encode("utf-8"),
+                ex=self.config.ttl_seconds,
+            )
+            return True
+        except redis.RedisError as exc:
+            self._handle_redis_error("L1 SET", exc)
+            return False
+
+    def _get_exact(self, exact_key: str) -> tuple[str, list[str], str] | None:
+        refreshed_atomically = False
+        try:
+            if self.config.sliding_ttl and hasattr(self._client, "getex"):
+                raw = self._client.getex(exact_key, ex=self.config.ttl_seconds)
+                refreshed_atomically = True
+            else:
+                raw = self._client.get(exact_key)
+        except redis.RedisError as exc:
+            self._handle_redis_error("L1 GET", exc)
+            return None
+
+        if not raw:
+            return None
+        try:
+            data = json.loads(_decode_str(raw))
+        except json.JSONDecodeError:
+            return None
+        answer = str(data.get("answer") or "").strip()
+        if not answer:
+            return None
+        if not refreshed_atomically:
+            self._refresh_ttl(exact_key)
+        sources = _parse_sources(data.get("sources"))
+        matched_query = str(data.get("query") or "")
+        return answer, sources, matched_query
+
+    def _build_semantic_filter(self, audience: str) -> str:
+        ver = self.config.version_tag
+        if audience == "chu_san":
+            return f"(@version:{{{ver}}} @audience:{{chu_san|chung}})"
+        if audience == "khach_hang":
+            return f"(@version:{{{ver}}} @audience:{{khach_hang|chung}})"
+        return f"(@version:{{{ver}}})"
+
+    def _get_semantic(
+        self, normalized: str, audience: str
+    ) -> tuple[str | None, list[str] | None, str | None, float | None, bytes | None]:
+        if not self.semantic_enabled or self.circuit_open or not self._ensure_semantic_index():
+            return None, None, None, None, None
+
+        vec_bytes = self._embed_query_bytes(normalized)
+        if vec_bytes is None:
+            return None, None, None, None, None
+
+        pre_filter = self._build_semantic_filter(audience)
+        knn_query = f"{pre_filter}=>[KNN 1 @embedding $vec AS score]"
+
+        timeout_ms = str(max(50, int(self.config.socket_timeout * 1000)))
+        try:
+            raw_res = self._client.execute_command(
+                "FT.SEARCH",
+                self.config.semantic_index_name,
+                knn_query,
+                "PARAMS",
+                "2",
+                "vec",
+                vec_bytes,
+                "RETURN",
+                "5",
+                "query",
+                "answer",
+                "sources",
+                "audience",
+                "score",
+                "SORTBY",
+                "score",
+                "ASC",
+                "TIMEOUT",
+                timeout_ms,
+                "DIALECT",
+                "2",
+            )
+        except redis.ResponseError as exc:
+            msg = str(exc).lower()
+            if "no such index" in msg:
+                with self._index_lock:
+                    self._index_ready = False
+                return None, None, None, None, vec_bytes
+            self._semantic_degraded = True
+            logger.warning(
+                "Redis L2 FT.SEARCH error (%s); degrading cache to L1-only.", exc
+            )
+            return None, None, None, None, vec_bytes
+        except redis.RedisError as exc:
+            self._handle_redis_error("L2 GET", exc)
+            return None, None, None, None, vec_bytes
+
+        parsed = _parse_ft_search_top1(raw_res)
+        if not parsed:
+            return None, None, None, None, vec_bytes
+        doc_key, doc = parsed
+
+        # Defensive audience mismatch guard
+        doc_audience = doc.get("audience", "chung") or "chung"
+        if audience != "chung" and doc_audience != "chung" and audience != doc_audience:
+            return None, None, None, None, vec_bytes
+
+        try:
+            cosine_distance = float(doc["score"])
+        except (KeyError, TypeError, ValueError):
+            return None, None, None, None, vec_bytes
+
+        similarity = 1.0 - cosine_distance
+        if similarity < self.config.semantic_similarity_threshold:
+            return None, None, None, similarity, vec_bytes
+
+        answer = doc.get("answer", "").strip()
+        if not answer:
+            return None, None, None, similarity, vec_bytes
+
+        if doc_key:
+            self._refresh_ttl(doc_key)
+        sources = _parse_sources(doc.get("sources"))
+        matched_query = doc.get("query", "")
+        return answer, sources, matched_query, similarity, vec_bytes
+
+    def get(self, query: str) -> CacheLookupResult:
+        """Check L1 Exact -> L2 Semantic cache. Always fails gracefully on Redis errors."""
+        started = time.perf_counter()
+        if not self.enabled:
+            return CacheLookupResult(hit=False, hit_type="miss", latency_ms=0.0)
+
+        normalized = normalize_query(query)
+        if not normalized:
+            return CacheLookupResult(hit=False, hit_type="miss", latency_ms=0.0)
+
+        if self.circuit_open:
+            self._inc_stat("circuit_skips")
+            self._inc_stat("misses")
+            return CacheLookupResult(hit=False, hit_type="miss", latency_ms=0.0)
+
+        exact_key = self._exact_key(normalized)
+        exact_hit = self._get_exact(exact_key)
+        if exact_hit is not None:
+            answer, sources, matched_query = exact_hit
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            self._inc_stat("exact_hits")
+            self._inc_stat("total_lookup_ms", latency_ms)
+            logger.info("Cache HIT [exact] latency_ms=%.2f key=%s", latency_ms, exact_key)
+            return CacheLookupResult(
+                hit=True,
+                hit_type="exact",
+                answer=answer,
+                sources=sources,
+                similarity=1.0,
+                latency_ms=latency_ms,
+                matched_query=matched_query,
+            )
+
+        audience = detect_query_audience(normalized)
+        sem_answer, sem_sources, sem_query, similarity, vec_bytes = self._get_semantic(
+            normalized, audience
+        )
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        self._inc_stat("total_lookup_ms", latency_ms)
+
+        if sem_answer is not None and sem_sources is not None:
+            self._inc_stat("semantic_hits")
+            # Promote L2 hit into L1 exact cache for sub-millisecond future hits
+            self._set_exact(exact_key, query.strip(), sem_answer, sem_sources)
+            logger.info(
+                "Cache HIT [semantic] audience=%s similarity=%.4f latency_ms=%.2f",
+                audience,
+                similarity or 0.0,
+                latency_ms,
+            )
+            return CacheLookupResult(
+                hit=True,
+                hit_type="semantic",
+                answer=sem_answer,
+                sources=sem_sources,
+                similarity=similarity,
+                latency_ms=latency_ms,
+                matched_query=sem_query,
+                query_vector_bytes=vec_bytes,
+            )
+
+        self._inc_stat("misses")
+        logger.debug(
+            "Cache MISS latency_ms=%.2f best_similarity=%s",
+            latency_ms,
+            f"{similarity:.4f}" if similarity is not None else "n/a",
+        )
+        return CacheLookupResult(
+            hit=False,
+            hit_type="miss",
+            similarity=similarity,
+            latency_ms=latency_ms,
+            query_vector_bytes=vec_bytes,
+        )
+
+    def set(
+        self,
+        query: str,
+        answer: str,
+        sources: Sequence[str] = (),
+        *,
+        query_vector_bytes: bytes | None = None,
+    ) -> bool:
+        """Write a validated static RAG response into L1 Exact and L2 Semantic caches."""
+        if not self.enabled:
+            return False
+        if self.circuit_open:
+            self._inc_stat("circuit_skips")
+            return False
+
+        normalized = normalize_query(query)
+        clean_answer = str(answer or "").strip()
+        if not normalized or not clean_answer:
+            return False
+
+        clean_sources = list(dict.fromkeys(str(s).strip() for s in sources if str(s).strip()))
+        exact_key = self._exact_key(normalized)
+        l1_ok = self._set_exact(exact_key, query.strip(), clean_answer, clean_sources)
+
+        l2_ok = False
+        if self.semantic_enabled and not self.circuit_open and self._ensure_semantic_index():
+            expected_bytes = self.config.embedding_dim * 4
+            vec_bytes = (
+                query_vector_bytes
+                if (
+                    query_vector_bytes is not None
+                    and len(query_vector_bytes) == expected_bytes
+                )
+                else self._embed_query_bytes(normalized)
+            )
+            if vec_bytes is not None:
+                sem_key = self._semantic_key(normalized)
+                audience = detect_query_audience(normalized)
+                try:
+                    pipe = self._client.pipeline(transaction=False)
+                    pipe.hset(
+                        sem_key,
+                        mapping={
+                            "query": query.strip().encode("utf-8"),
+                            "answer": clean_answer.encode("utf-8"),
+                            "sources": json.dumps(
+                                clean_sources, ensure_ascii=False
+                            ).encode("utf-8"),
+                            "audience": audience.encode("utf-8"),
+                            "version": self.config.version_tag.encode("utf-8"),
+                            "created_at": str(time.time()).encode("utf-8"),
+                            "embedding": vec_bytes,
+                        },
+                    )
+                    pipe.expire(sem_key, self.config.ttl_seconds)
+                    pipe.execute()
+                    l2_ok = True
+                except redis.RedisError as exc:
+                    self._handle_redis_error("L2 SET", exc)
+
+        if l1_ok or l2_ok:
+            self._inc_stat("writes")
+        return l1_ok or l2_ok
+
+    def invalidate_rag_cache(self) -> int:
+        """Delete all ``rag:exact:*`` and ``rag:semantic:*`` keys via ``SCAN`` (never ``KEYS *``)."""
+        if self.circuit_open:
+            self._inc_stat("circuit_skips")
+            return 0
+        deleted = 0
+        patterns = (
+            f"{self.config.exact_prefix}*",
+            f"{self.config.semantic_prefix}*",
+        )
+        unlink_fn = getattr(self._client, "unlink", self._client.delete)
+        try:
+            for pattern in patterns:
+                batch: list[Any] = []
+                for key in self._client.scan_iter(match=pattern, count=_SCAN_BATCH_SIZE):
+                    batch.append(key)
+                    if len(batch) >= _SCAN_BATCH_SIZE:
+                        deleted += int(unlink_fn(*batch))
+                        batch.clear()
+                if batch:
+                    deleted += int(unlink_fn(*batch))
+        except redis.RedisError as exc:
+            self._handle_redis_error("INVALIDATE", exc)
+            return deleted
+
+        self._inc_stat("invalidations")
+        logger.info("Invalidated %d RAG cache key(s).", deleted)
+        return deleted
