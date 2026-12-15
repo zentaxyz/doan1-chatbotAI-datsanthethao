@@ -1,0 +1,786 @@
+"""Read-only SQL query functions for the AI SQL Tools layer.
+
+Security & Performance Principles
+---------------------------------
+- Every query runs strictly through ``database.ai_readonly_connection()``
+  (``mode=ro``, ``PRAGMA query_only = ON``, and ``set_authorizer`` blocking
+  writes, table ``ChuSan``, and column ``MatKhau``).
+- 100% parameterized queries (``?``) with escaped ``LIKE`` wildcards.
+- Explicit column whitelists aligned 100% with the ``v_ai_*`` views in
+  ``database/quanlydatsan.db``; never ``SELECT *`` on base tables.
+- Index-friendly predicates: exact uppercase equality (``MaKhach = ?``,
+  ``MaPhieu = ?``, ``MaSan = ?``, ``MaTrangThai = ?``, ``SoDienThoai = ?``)
+  without wrapping indexed columns in functions so SQLite uses B-tree indexes.
+- Batched secondary queries (``IN (?, ...)``) for optional ``include_rules``
+  and ``include_events`` to avoid N+1 queries and save tokens for small LLMs.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from database import ai_readonly_connection
+
+logger = logging.getLogger(__name__)
+
+try:
+    _VN_TZ: tzinfo = ZoneInfo("Asia/Ho_Chi_Minh")
+except ZoneInfoNotFoundError:
+    _VN_TZ = timezone(timedelta(hours=7))
+
+DEFAULT_LIMIT = 5
+MAX_LIMIT = 10
+MAX_EVENTS_PER_FIELD = 5
+DEFAULT_UPCOMING_DAYS = 7
+MAX_UPCOMING_DAYS = 14
+
+_FIELD_CODE_RE = re.compile(r"^[A-Za-z]{2,4}\d{1,4}$")
+_STATUS_CODE_RE = re.compile(r"^TT\d{2}$", re.IGNORECASE)
+_FULL_PHONE_RE = re.compile(r"^0\d{8,10}$")
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_MONTH_DAY_RE = re.compile(r"^(\d{2})-(\d{2})$")
+
+
+def _clamp_limit(
+    limit: int | None, default: int = DEFAULT_LIMIT, maximum: int = MAX_LIMIT
+) -> int:
+    if limit is None:
+        return default
+    return max(1, min(int(limit), maximum))
+
+
+def _clean_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned if cleaned else None
+
+
+def _normalize_status(value: str | None) -> str | None:
+    """Normalize slash-joined status strings like ``'TT05/Đang mở'`` -> ``'Đang mở'``."""
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return None
+    if "/" in cleaned:
+        parts = [p.strip() for p in cleaned.split("/") if p.strip()]
+        non_codes = [p for p in parts if not _STATUS_CODE_RE.match(p)]
+        if non_codes:
+            return non_codes[0]
+        if parts:
+            return parts[0]
+    return cleaned
+
+
+def _like_pattern(value: str) -> str:
+    """Build a case-folded substring LIKE pattern with escaped wildcards."""
+    escaped = (
+        value.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    return f"%{escaped}%"
+
+
+def _compact_dict(row: dict[str, Any]) -> dict[str, Any]:
+    """Strip surrounding whitespace on string values to keep JSON payloads concise."""
+    out: dict[str, Any] = {}
+    for key, val in row.items():
+        if isinstance(val, str):
+            val = val.strip()
+        out[key] = val
+    return out
+
+
+def search_fields(
+    keyword: str | None = None,
+    field_type: str | None = None,
+    max_price: float | None = None,
+    status: str | None = None,
+    include_rules: bool = False,
+    include_events: bool = False,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Search sports fields from ``v_ai_san`` with optional rules and events.
+
+    By default, queries ONLY ``v_ai_san`` (field info + ``DanhSachDichVu`` +
+    ``TomTatVeThang``) and skips ``v_ai_san_dieu_khoan`` and ``v_ai_san_su_kien``
+    to minimize LLM token usage.
+    """
+    safe_limit = _clamp_limit(limit)
+    kw = _clean_text(keyword)
+    ftype = _clean_text(field_type)
+    st = _normalize_status(status)
+
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    if kw:
+        if _FIELD_CODE_RE.match(kw):
+            # Direct PK lookup on San(MaSan)
+            conditions.append("MaSan = ?")
+            params.append(kw.upper())
+        else:
+            pat = _like_pattern(kw)
+            conditions.append(
+                "(vi_lower(TenSan) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pat, pat, pat, pat])
+
+    if ftype:
+        conditions.append("vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(ftype))
+
+    if max_price is not None:
+        conditions.append("GiaTheoGio IS NOT NULL AND GiaTheoGio <= ?")
+        params.append(max_price)
+
+    if st:
+        if _STATUS_CODE_RE.match(st):
+            conditions.append("MaTrangThai = ?")
+            params.append(st.upper())
+        else:
+            conditions.append("vi_lower(COALESCE(TenTrangThai, '')) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(st))
+
+    where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = (
+        "SELECT MaSan, TenSan, TenLoaiSan, Diachi, GioBatDau, GioKetThuc, "
+        "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang "
+        f"FROM v_ai_san{where_sql} "
+        "ORDER BY MaSan ASC "
+        "LIMIT ?"
+    )
+    params.append(safe_limit)
+
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+        fields = [_compact_dict(dict(r)) for r in rows]
+        if not fields:
+            return []
+
+        field_ids = [f["MaSan"] for f in fields]
+        placeholders = ", ".join("?" for _ in field_ids)
+
+        if include_rules:
+            rules_sql = (
+                "SELECT MaSan, DieuKhoanSan "
+                "FROM v_ai_san_dieu_khoan "
+                f"WHERE MaSan IN ({placeholders})"
+            )
+            rules_map = {
+                row["MaSan"]: row["DieuKhoanSan"].strip()
+                if isinstance(row["DieuKhoanSan"], str)
+                else row["DieuKhoanSan"]
+                for row in conn.execute(rules_sql, field_ids).fetchall()
+            }
+            for item in fields:
+                item["DieuKhoanSan"] = rules_map.get(item["MaSan"])
+
+        if include_events:
+            events_sql = (
+                "SELECT MaSan, TenSuKien, NgayBatDau, NgayKetThuc, Noidung "
+                "FROM v_ai_san_su_kien "
+                f"WHERE MaSan IN ({placeholders}) OR MaSan IS NULL "
+                "ORDER BY CASE WHEN MaSan IS NULL THEN 1 ELSE 0 END, NgayBatDau ASC"
+            )
+            per_field: dict[str, list[dict[str, Any]]] = {fid: [] for fid in field_ids}
+            global_events: list[dict[str, Any]] = []
+            for row in conn.execute(events_sql, field_ids).fetchall():
+                ev = _compact_dict(
+                    {
+                        "TenSuKien": row["TenSuKien"],
+                        "NgayBatDau": row["NgayBatDau"],
+                        "NgayKetThuc": row["NgayKetThuc"],
+                        "Noidung": row["Noidung"],
+                        "PhamVi": "Toàn hệ thống"
+                        if row["MaSan"] is None
+                        else row["MaSan"],
+                    }
+                )
+                if row["MaSan"] is None:
+                    global_events.append(ev)
+                elif row["MaSan"] in per_field:
+                    per_field[row["MaSan"]].append(ev)
+
+            for item in fields:
+                combined = per_field[item["MaSan"]] + global_events
+                item["SuKien"] = combined[:MAX_EVENTS_PER_FIELD]
+
+    return fields
+
+
+def search_customer(
+    keyword: str | None = None,
+    customer_id: str | None = None,
+    phone: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Search customer profiles from ``v_ai_khach_hang`` (never accesses ``MatKhau``)."""
+    safe_limit = _clamp_limit(limit)
+    cid = _clean_text(customer_id)
+    ph = _clean_text(phone)
+    kw = _clean_text(keyword)
+
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    if cid:
+        # Direct PK lookup on KhachHang(MaKhach)
+        conditions.append("MaKhach = ?")
+        params.append(cid.upper())
+
+    if ph:
+        digits = re.sub(r"[\s.-]+", "", ph)
+        if _FULL_PHONE_RE.match(digits):
+            # Direct index lookup on idx_khach_sdt(SoDienThoai)
+            conditions.append("SoDienThoai = ?")
+            params.append(digits)
+        else:
+            conditions.append("SoDienThoai LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(digits))
+
+    if kw:
+        pat = _like_pattern(kw)
+        conditions.append(
+            "(MaKhach = ? "
+            "OR vi_lower(TenKhach) LIKE ? ESCAPE '\\' "
+            "OR SoDienThoai LIKE ? ESCAPE '\\' "
+            "OR vi_lower(COALESCE(Email, '')) LIKE ? ESCAPE '\\' "
+            "OR vi_lower(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\')"
+        )
+        params.extend([kw.upper(), pat, pat, pat, pat])
+
+    where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = (
+        "SELECT MaKhach, TenKhach, SoDienThoai, Email, GioiTinh, NgaySinh, Diachi "
+        f"FROM v_ai_khach_hang{where_sql} "
+        "ORDER BY MaKhach ASC "
+        "LIMIT ?"
+    )
+    params.append(safe_limit)
+
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
+def get_customer_bookings(
+    customer_id: str,
+    status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve a customer's booking history from ``v_ai_phieu_dat``, newest first."""
+    cid = _clean_text(customer_id)
+    if not cid:
+        raise ValueError("customer_id is required")
+
+    safe_limit = _clamp_limit(limit)
+    st = _normalize_status(status)
+    d_from = _clean_text(date_from)
+    d_to = _clean_text(date_to)
+
+    # Index-friendly equality on idx_phieu_makhach_ngay(MaKhach, NgaySuDung DESC)
+    conditions = ["MaKhach = ?"]
+    params: list[Any] = [cid.upper()]
+
+    if st:
+        if _STATUS_CODE_RE.match(st):
+            conditions.append("MaTrangThai = ?")
+            params.append(st.upper())
+        else:
+            conditions.append("vi_lower(COALESCE(TenTrangThai, '')) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(st))
+
+    if d_from:
+        conditions.append("NgaySuDung >= ?")
+        params.append(d_from)
+
+    if d_to:
+        conditions.append("NgaySuDung <= ?")
+        params.append(d_to)
+
+    sql = (
+        "SELECT MaPhieu, MaKhach, TenKhach, MaSan, TenSan, TenLoaiSan, "
+        "NgayDat, NgaySuDung, ThoiGianBatDau, ThoiGianKetThuc, "
+        "TongTien, MaTrangThai, TenTrangThai, XacNhanThanhToan, "
+        "SoLanThanhToan, TongDaThanhToan "
+        f"FROM v_ai_phieu_dat WHERE {' AND '.join(conditions)} "
+        "ORDER BY NgaySuDung DESC, ThoiGianBatDau DESC, MaPhieu DESC "
+        "LIMIT ?"
+    )
+    params.append(safe_limit)
+
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
+def get_booking_details(
+    booking_id: str,
+    customer_id: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Retrieve one booking from ``v_ai_phieu_dat`` with its ``LichSuThanhToan`` entries.
+
+    When ``customer_id`` is provided, ownership is enforced directly in SQL.
+    """
+    bid = _clean_text(booking_id)
+    if not bid:
+        raise ValueError("booking_id is required")
+
+    cid = _clean_text(customer_id)
+    # Direct PK seek on PhieuDatSan(MaPhieu)
+    conditions = ["MaPhieu = ?"]
+    params: list[Any] = [bid.upper()]
+
+    if cid:
+        conditions.append("MaKhach = ?")
+        params.append(cid.upper())
+
+    booking_sql = (
+        "SELECT MaPhieu, MaKhach, TenKhach, MaSan, TenSan, TenLoaiSan, "
+        "NgayDat, NgaySuDung, ThoiGianBatDau, ThoiGianKetThuc, "
+        "TongTien, MaTrangThai, TenTrangThai, XacNhanThanhToan, "
+        "SoLanThanhToan, TongDaThanhToan, LanThanhToanCuoi, PhuongThucGanNhat "
+        f"FROM v_ai_phieu_dat WHERE {' AND '.join(conditions)} "
+        "LIMIT 1"
+    )
+    payments_sql = (
+        "SELECT l.MaThanhToan, l.ThoiGianThanhToan, l.PhuongThucThanhToan, "
+        "l.SoTien, l.MaTrangThai, TRIM(tt.TenTrangThai) AS TenTrangThai "
+        "FROM LichSuThanhToan l "
+        "LEFT JOIN TrangThai tt ON tt.MaTrangThai = l.MaTrangThai "
+        "WHERE l.MaPhieu = ? "
+        "ORDER BY l.ThoiGianThanhToan DESC, l.MaThanhToan DESC"
+    )
+
+    with ai_readonly_connection(db_path) as conn:
+        row = conn.execute(booking_sql, params).fetchone()
+        if row is None:
+            return None
+        booking = _compact_dict(dict(row))
+        payment_rows = conn.execute(payments_sql, (booking["MaPhieu"],)).fetchall()
+        booking["LichSuThanhToan"] = [_compact_dict(dict(p)) for p in payment_rows]
+    return booking
+
+
+def get_booking_statistics(
+    customer_id: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Retrieve booking counts by status and totals from ``v_ai_thong_ke_khach_hang``."""
+    cid = _clean_text(customer_id)
+    if not cid:
+        raise ValueError("customer_id is required")
+
+    sql = (
+        "SELECT MaKhach, TenKhach, TongSoPhieu, SoPhieuChoDuyet, SoPhieuDaDat, "
+        "SoPhieuDaHuy, SoPhieuDaThanhToan, TongTienHieuLuc, TongTienDaThanhToan "
+        "FROM v_ai_thong_ke_khach_hang "
+        "WHERE MaKhach = ? "
+        "LIMIT 1"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        row = conn.execute(sql, (cid.upper(),)).fetchone()
+    return _compact_dict(dict(row)) if row is not None else None
+
+
+def list_field_types(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """List all sports field categories in the system (for 'hệ thống có những loại sân nào?')."""
+    sql = (
+        "SELECT l.MaLoaiSan, l.TenLoaiSan, COUNT(s.MaSan) AS SoLuongSan "
+        "FROM LoaiSan l "
+        "LEFT JOIN San s ON s.MaLoaiSan = l.MaLoaiSan "
+        "GROUP BY l.MaLoaiSan, l.TenLoaiSan "
+        "ORDER BY l.MaLoaiSan ASC"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
+def get_field_monthly_passes(
+    field_name: str,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve monthly passes from ``v_ai_ve_thang`` filtered by field name (or field code)."""
+    target = _clean_text(field_name)
+    if not target:
+        raise ValueError("field_name is required")
+
+    safe_limit = _clamp_limit(limit)
+    if _FIELD_CODE_RE.match(target):
+        where_sql = "WHERE MaSan = ?"
+        params: list[Any] = [target.upper(), safe_limit]
+    else:
+        where_sql = "WHERE vi_lower(TenSan) LIKE ? ESCAPE '\\'"
+        params = [_like_pattern(target), safe_limit]
+
+    sql = (
+        "SELECT MaVe, MaSan, TenSan, TenLoaiSan, TenVe, GiaVe, SoBuoi, KhungGio, GhiChu "
+        f"FROM v_ai_ve_thang {where_sql} "
+        "ORDER BY MaSan ASC, GiaVe ASC "
+        "LIMIT ?"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
+def _resolve_event_window(
+    raw_start: str | None,
+    raw_end: str | None,
+    ref_day: date,
+) -> tuple[date, date] | None:
+    """Resolve ``YYYY-MM-DD`` or recurring ``MM-DD`` event dates relative to ``ref_day``."""
+    start_str = _clean_text(raw_start)
+    if not start_str:
+        return None
+    end_str = _clean_text(raw_end)
+
+    m_iso = _ISO_DATE_RE.match(start_str)
+    if m_iso:
+        try:
+            start_dt = date(
+                int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+            )
+        except ValueError:
+            return None
+        end_dt = start_dt
+        if end_str:
+            m_end = _ISO_DATE_RE.match(end_str)
+            if m_end:
+                try:
+                    end_dt = date(
+                        int(m_end.group(1)), int(m_end.group(2)), int(m_end.group(3))
+                    )
+                except ValueError:
+                    end_dt = start_dt
+        return start_dt, max(start_dt, end_dt)
+
+    m_md = _MONTH_DAY_RE.match(start_str)
+    if m_md:
+        month, day = int(m_md.group(1)), int(m_md.group(2))
+        for year in (ref_day.year, ref_day.year + 1):
+            try:
+                start_dt = date(year, month, day)
+            except ValueError:
+                continue
+            end_dt = start_dt
+            if end_str:
+                m_end_md = _MONTH_DAY_RE.match(end_str)
+                if m_end_md:
+                    try:
+                        end_dt = date(
+                            year, int(m_end_md.group(1)), int(m_end_md.group(2))
+                        )
+                        if end_dt < start_dt:
+                            end_dt = date(
+                                year + 1, int(m_end_md.group(1)), int(m_end_md.group(2))
+                            )
+                    except ValueError:
+                        end_dt = start_dt
+            if end_dt >= ref_day:
+                return start_dt, end_dt
+    return None
+
+
+def get_upcoming_events(
+    field_keyword: str | None = None,
+    days_ahead: int = DEFAULT_UPCOMING_DAYS,
+    reference_date: str | date | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve upcoming events within the next ``days_ahead`` days (default 7, ideal 5-7 days)."""
+    safe_limit = _clamp_limit(limit)
+    safe_days = max(1, min(int(days_ahead), MAX_UPCOMING_DAYS))
+    if isinstance(reference_date, date):
+        ref_day = reference_date
+    elif isinstance(reference_date, str) and reference_date.strip():
+        ref_day = datetime.strptime(reference_date.strip(), "%Y-%m-%d").date()
+    else:
+        ref_day = datetime.now(_VN_TZ).date()
+    window_end = ref_day + timedelta(days=safe_days)
+
+    kw = _clean_text(field_keyword)
+    params: list[Any] = []
+    where_sql = ""
+    if kw:
+        if _FIELD_CODE_RE.match(kw):
+            where_sql = " WHERE MaSan = ? OR MaSan IS NULL"
+            params.append(kw.upper())
+        else:
+            where_sql = " WHERE vi_lower(COALESCE(TenSan, '')) LIKE ? ESCAPE '\\' OR MaSan IS NULL"
+            params.append(_like_pattern(kw))
+
+    sql = (
+        "SELECT MaSan, TenSan, TenSuKien, NgayBatDau, NgayKetThuc, Noidung "
+        f"FROM v_ai_san_su_kien{where_sql}"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    upcoming: list[tuple[date, dict[str, Any]]] = []
+    for row in rows:
+        resolved = _resolve_event_window(row["NgayBatDau"], row["NgayKetThuc"], ref_day)
+        if resolved is None:
+            continue
+        start_dt, end_dt = resolved
+        if end_dt < ref_day or start_dt > window_end:
+            continue
+        days_until = max(0, (start_dt - ref_day).days)
+        upcoming.append(
+            (
+                start_dt,
+                _compact_dict(
+                    {
+                        "TenSuKien": row["TenSuKien"],
+                        "NgayBatDau": start_dt.isoformat(),
+                        "NgayKetThuc": end_dt.isoformat()
+                        if end_dt != start_dt
+                        else None,
+                        "Noidung": row["Noidung"],
+                        "PhamVi": "Toàn hệ thống"
+                        if row["MaSan"] is None
+                        else (row["TenSan"] or row["MaSan"]),
+                        "ConLaiNgay": days_until,
+                    }
+                ),
+            )
+        )
+
+    upcoming.sort(key=lambda item: (item[0], item[1]["TenSuKien"]))
+    return [item[1] for item in upcoming[:safe_limit]]
+
+
+def _parse_hhmm(value: str | None) -> int | None:
+    """Convert ``HH:MM`` (or ``HH:MM:SS``) into minutes since midnight."""
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return None
+    parts = cleaned.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hours, minutes = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hours <= 24 and 0 <= minutes < 60):
+        return None
+    return hours * 60 + minutes
+
+
+def _fmt_hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _compute_free_slots(
+    open_time: str | None,
+    close_time: str | None,
+    busy_slots: list[dict[str, Any]],
+) -> list[str] | None:
+    """Subtract busy ``(ThoiGianBatDau, ThoiGianKetThuc)`` from ``[open_time, close_time]``."""
+    start_m = _parse_hhmm(open_time)
+    end_m = _parse_hhmm(close_time)
+    if start_m is None or end_m is None or end_m <= start_m:
+        return None
+
+    intervals: list[tuple[int, int]] = []
+    for slot in busy_slots:
+        s = _parse_hhmm(slot.get("ThoiGianBatDau"))
+        e = _parse_hhmm(slot.get("ThoiGianKetThuc"))
+        if s is None or e is None or e <= s:
+            continue
+        clipped_s = max(start_m, s)
+        clipped_e = min(end_m, e)
+        if clipped_e > clipped_s:
+            intervals.append((clipped_s, clipped_e))
+
+    intervals.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    free: list[str] = []
+    cursor = start_m
+    for s, e in merged:
+        if s > cursor:
+            free.append(f"{_fmt_hhmm(cursor)}-{_fmt_hhmm(s)}")
+        cursor = max(cursor, e)
+    if cursor < end_m:
+        free.append(f"{_fmt_hhmm(cursor)}-{_fmt_hhmm(end_m)}")
+    return free
+
+
+def check_field_availability(
+    field_id_or_name: str,
+    usage_date: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Check busy and remaining free slots of a field on a given date via ``v_ai_lich_ban`` (zero PII)."""
+    target = _clean_text(field_id_or_name)
+    day = _clean_text(usage_date)
+    if not target or not day:
+        raise ValueError("field_id_or_name and usage_date are required")
+
+    if _FIELD_CODE_RE.match(target):
+        field_sql = (
+            "SELECT MaSan, TenSan, TenLoaiSan, GioBatDau, GioKetThuc, MaTrangThai, TenTrangThai "
+            "FROM v_ai_san WHERE MaSan = ? LIMIT 1"
+        )
+        field_params: tuple[Any, ...] = (target.upper(),)
+    else:
+        field_sql = (
+            "SELECT MaSan, TenSan, TenLoaiSan, GioBatDau, GioKetThuc, MaTrangThai, TenTrangThai "
+            "FROM v_ai_san WHERE vi_lower(TenSan) LIKE ? ESCAPE '\\' ORDER BY MaSan ASC LIMIT 1"
+        )
+        field_params = (_like_pattern(target),)
+
+    slots_sql = (
+        "SELECT ThoiGianBatDau, ThoiGianKetThuc, MaTrangThai, TenTrangThai "
+        "FROM v_ai_lich_ban "
+        "WHERE MaSan = ? AND NgaySuDung = ? "
+        "ORDER BY ThoiGianBatDau ASC"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        field_row = conn.execute(field_sql, field_params).fetchone()
+        if field_row is None:
+            return None
+        field = _compact_dict(dict(field_row))
+        busy_rows = conn.execute(slots_sql, (field["MaSan"], day)).fetchall()
+
+    busy_slots = [_compact_dict(dict(r)) for r in busy_rows]
+    is_closed = str(field.get("MaTrangThai") or "").upper() == "TT06"
+
+    if is_closed:
+        free_slots: list[str] | None = []
+        note = "Sân hiện đang đóng cửa, không nhận đặt lịch."
+    else:
+        free_slots = _compute_free_slots(
+            field["GioBatDau"], field["GioKetThuc"], busy_slots
+        )
+        if free_slots is not None:
+            if not free_slots:
+                note = "Sân đã kín lịch trong toàn bộ khung giờ hoạt động ngày này."
+            elif not busy_slots:
+                note = "Sân còn trống toàn bộ khung giờ hoạt động trong ngày này."
+            else:
+                note = "Các khung giờ ngoài KhungGioDaDat vẫn còn trống (xem KhungGioConTrong)."
+        else:
+            if not busy_slots:
+                note = "Chưa có khung giờ nào được đặt trong ngày này; sân còn trống trong giờ hoạt động."
+            else:
+                note = (
+                    "Chỉ các khung giờ trong KhungGioDaDat là đã bận; "
+                    "các khung giờ khác trong ngày vẫn còn trống (hệ thống chưa lưu giờ mở/đóng cửa cố định của sân này)."
+                )
+
+    result: dict[str, Any] = {
+        "MaSan": field["MaSan"],
+        "TenSan": field["TenSan"],
+        "TenLoaiSan": field["TenLoaiSan"],
+        "TenTrangThai": field["TenTrangThai"],
+        "GioBatDau": field["GioBatDau"],
+        "GioKetThuc": field["GioKetThuc"],
+        "NgaySuDung": day,
+        "KhungGioDaDat": busy_slots,
+        "GhiChu": note,
+    }
+    if free_slots is not None:
+        result["KhungGioConTrong"] = free_slots
+    return result
+
+
+def get_system_bookings(
+    status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve system-wide bookings for staff/admin (e.g., pending approvals ``TT01``)."""
+    safe_limit = _clamp_limit(limit)
+    st = _normalize_status(status)
+    d_from = _clean_text(date_from)
+    d_to = _clean_text(date_to)
+
+    conditions: list[str] = []
+    params: list[Any] = []
+    if st:
+        if _STATUS_CODE_RE.match(st):
+            conditions.append("MaTrangThai = ?")
+            params.append(st.upper())
+        else:
+            conditions.append("vi_lower(COALESCE(TenTrangThai, '')) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(st))
+    if d_from:
+        conditions.append("NgaySuDung >= ?")
+        params.append(d_from)
+    if d_to:
+        conditions.append("NgaySuDung <= ?")
+        params.append(d_to)
+
+    where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = (
+        "SELECT MaPhieu, MaKhach, TenKhach, MaSan, TenSan, TenLoaiSan, "
+        "NgayDat, NgaySuDung, ThoiGianBatDau, ThoiGianKetThuc, "
+        "TongTien, MaTrangThai, TenTrangThai, XacNhanThanhToan "
+        f"FROM v_ai_phieu_dat{where_sql} "
+        "ORDER BY NgaySuDung DESC, ThoiGianBatDau DESC, MaPhieu DESC "
+        "LIMIT ?"
+    )
+    params.append(safe_limit)
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
+def get_system_booking_statistics(
+    date_from: str | None = None,
+    date_to: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Retrieve system-wide booking & revenue summary for staff/admin."""
+    d_from = _clean_text(date_from)
+    d_to = _clean_text(date_to)
+
+    conditions: list[str] = []
+    params: list[Any] = []
+    if d_from:
+        conditions.append("NgaySuDung >= ?")
+        params.append(d_from)
+    if d_to:
+        conditions.append("NgaySuDung <= ?")
+        params.append(d_to)
+
+    where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = (
+        "SELECT "
+        "COUNT(MaPhieu) AS TongSoPhieu, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai = 'TT01' THEN 1 ELSE 0 END), 0) AS SoPhieuChoDuyet, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai = 'TT02' THEN 1 ELSE 0 END), 0) AS SoPhieuDaDat, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai = 'TT03' THEN 1 ELSE 0 END), 0) AS SoPhieuDaHuy, "
+        "COALESCE(SUM(CASE WHEN XacNhanThanhToan = 1 THEN 1 ELSE 0 END), 0) AS SoPhieuDaThanhToan, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai != 'TT03' THEN TongTien ELSE 0 END), 0) AS TongTienHieuLuc, "
+        "COALESCE(SUM(CASE WHEN XacNhanThanhToan = 1 THEN TongTien ELSE 0 END), 0) AS TongTienDaThanhToan "
+        f"FROM v_ai_phieu_dat{where_sql}"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        row = conn.execute(sql, params).fetchone()
+    return _compact_dict(dict(row))
