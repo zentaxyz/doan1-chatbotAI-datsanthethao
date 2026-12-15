@@ -1,0 +1,108 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+
+# Distribution / packaging
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Testing
+htmlcov/
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+
+# Translations
+*.mo
+*.pot
+
+# Django / logs
+*.log
+
+# Sphinx
+docs/_build/
+
+# PyBuilder
+target/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+.agent
+
+# Database
+*.rdb
+
+# IDE
+.idea/
+.spyproject/
+
+# VS Code
+# Chia sẻ cấu hình VS Code chung nếu cần
+# .vscode/
+*.code-workspace
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+
+# Vim
+*.swp
+*.swo
+
+# Mypy
+.mypy_cache/
+
+# Virtual environment
+.venv/
+venv/
+
+# ChromaDB
+[Dd]atabase/chroma/
+
+# Embedding models
+/models/
+
+#agents skill
+.agents/
+.claude/
+.continue/
+skills-lock.json
+
+#others
+*.db-journal
+*.db-wal
+*.db-shm
+.pytest_cache/
+.ruff_cache/
