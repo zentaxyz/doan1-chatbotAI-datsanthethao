@@ -4,7 +4,7 @@ Security & Performance Principles
 ---------------------------------
 - Every query runs strictly through ``database.ai_readonly_connection()``
   (``mode=ro``, ``PRAGMA query_only = ON``, and ``set_authorizer`` blocking
-  writes, table ``ChuSan``, and column ``MatKhau``).
+  writes, table ``Admin``, and column ``MatKhau``).
 - 100% parameterized queries (``?``) with escaped ``LIKE`` wildcards.
 - Explicit column whitelists aligned 100% with the ``v_ai_*`` views in
   ``database/quanlydatsan.db``; never ``SELECT *`` on base tables.
@@ -784,3 +784,234 @@ def get_system_booking_statistics(
     with ai_readonly_connection(db_path) as conn:
         row = conn.execute(sql, params).fetchone()
     return _compact_dict(dict(row))
+
+
+# --------------------------------------------------------------------------- #
+# Owner (ChuSan) Strictly-Scoped Read-Only Queries (Always WHERE MaChuSan = ?)
+# --------------------------------------------------------------------------- #
+def get_owner_profile(
+    owner_id: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return safe profile of the authenticated field owner from ``v_ai_chu_san``."""
+    oid = _clean_text(owner_id)
+    if not oid:
+        return None
+    sql = (
+        "SELECT MaChuSan, TenChuSan, SoDienThoai, Email, MST, Quyen "
+        "FROM v_ai_chu_san "
+        "WHERE MaChuSan = ? "
+        "LIMIT 1"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        row = conn.execute(sql, (oid.upper(),)).fetchone()
+    return _compact_dict(dict(row)) if row is not None else None
+
+
+def get_owner_fields(
+    owner_id: str,
+    keyword: str | None = None,
+    field_type: str | None = None,
+    status: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return sports fields owned strictly by ``owner_id`` from ``v_ai_san_chu_san``."""
+    oid = _clean_text(owner_id)
+    if not oid:
+        return []
+
+    lim = _clamp_limit(limit)
+    kw = _clean_text(keyword)
+    ftype = _clean_text(field_type)
+    st = _normalize_status(status)
+
+    conditions: list[str] = ["MaChuSan = ?"]
+    params: list[Any] = [oid.upper()]
+
+    if kw:
+        if _FIELD_CODE_RE.match(kw):
+            conditions.append("MaSan = ?")
+            params.append(kw.upper())
+        else:
+            pat = _like_pattern(kw)
+            conditions.append(
+                "(vi_lower(TenSan) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(Diachi) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(DanhSachDichVu) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pat, pat, pat])
+
+    if ftype:
+        conditions.append("vi_lower(TenLoaiSan) LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(ftype))
+
+    if st:
+        if _STATUS_CODE_RE.match(st):
+            conditions.append("MaTrangThai = ?")
+            params.append(st.upper())
+        else:
+            conditions.append("vi_lower(TenTrangThai) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(st))
+
+    sql = (
+        "SELECT MaSan, TenSan, MaChuSan, TenLoaiSan, Diachi, GioBatDau, GioKetThuc, "
+        "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang "
+        f"FROM v_ai_san_chu_san WHERE {' AND '.join(conditions)} "
+        "ORDER BY MaSan ASC LIMIT ?"
+    )
+    params.append(lim)
+
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
+def get_owner_bookings(
+    owner_id: str,
+    field_id: str | None = None,
+    status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return bookings belonging strictly to fields owned by ``owner_id``."""
+    oid = _clean_text(owner_id)
+    if not oid:
+        return []
+
+    lim = _clamp_limit(limit)
+    fid = _clean_text(field_id)
+    st = _normalize_status(status)
+    d_from = _clean_text(date_from)
+    d_to = _clean_text(date_to)
+
+    conditions: list[str] = ["MaChuSan = ?"]
+    params: list[Any] = [oid.upper()]
+
+    if fid:
+        if _FIELD_CODE_RE.match(fid):
+            conditions.append("MaSan = ?")
+            params.append(fid.upper())
+        else:
+            conditions.append("vi_lower(TenSan) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(fid))
+
+    if st:
+        if _STATUS_CODE_RE.match(st):
+            conditions.append("MaTrangThai = ?")
+            params.append(st.upper())
+        else:
+            conditions.append("vi_lower(TenTrangThai) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(st))
+
+    if d_from:
+        conditions.append("NgaySuDung >= ?")
+        params.append(d_from)
+    if d_to:
+        conditions.append("NgaySuDung <= ?")
+        params.append(d_to)
+
+    sql = (
+        "SELECT MaPhieu, MaChuSan, MaKhach, TenKhach, SoDienThoai, MaSan, TenSan, "
+        "TenLoaiSan, NgayDat, NgaySuDung, ThoiGianBatDau, ThoiGianKetThuc, "
+        "TongTien, TenTrangThai, XacNhanThanhToan, TongDaThanhToan "
+        f"FROM v_ai_phieu_dat_chu_san WHERE {' AND '.join(conditions)} "
+        "ORDER BY NgaySuDung DESC, ThoiGianBatDau DESC LIMIT ?"
+    )
+    params.append(lim)
+
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
+def get_owner_booking_detail(
+    owner_id: str,
+    booking_id: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return a single booking detail ONLY if its field belongs to ``owner_id``."""
+    oid = _clean_text(owner_id)
+    bid = _clean_text(booking_id)
+    if not oid or not bid:
+        return None
+
+    booking_sql = (
+        "SELECT MaPhieu, MaChuSan, MaKhach, TenKhach, SoDienThoai, MaSan, TenSan, "
+        "TenLoaiSan, NgayDat, NgaySuDung, ThoiGianBatDau, ThoiGianKetThuc, "
+        "TongTien, TenTrangThai, XacNhanThanhToan, SoLanThanhToan, TongDaThanhToan, "
+        "LanThanhToanCuoi, PhuongThucGanNhat "
+        "FROM v_ai_phieu_dat_chu_san "
+        "WHERE MaPhieu = ? AND MaChuSan = ? LIMIT 1"
+    )
+    payments_sql = (
+        "SELECT l.MaThanhToan, l.ThoiGianThanhToan, l.PhuongThucThanhToan, "
+        "l.SoTien, t.TenTrangThai "
+        "FROM LichSuThanhToan l "
+        "LEFT JOIN TrangThai t ON t.MaTrangThai = l.MaTrangThai "
+        "WHERE l.MaPhieu = ? "
+        "ORDER BY l.ThoiGianThanhToan DESC"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        row = conn.execute(booking_sql, (bid.upper(), oid.upper())).fetchone()
+        if row is None:
+            return None
+        result = _compact_dict(dict(row))
+        pay_rows = conn.execute(payments_sql, (result["MaPhieu"],)).fetchall()
+    result["LichSuThanhToan"] = [_compact_dict(dict(r)) for r in pay_rows]
+    return result
+
+
+def get_owner_revenue_statistics(
+    owner_id: str,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return booking & revenue statistics scoped strictly to ``owner_id`` (``WHERE MaChuSan = ?``)."""
+    oid = _clean_text(owner_id)
+    if not oid:
+        return None
+
+    d_from = _clean_text(date_from)
+    d_to = _clean_text(date_to)
+    upper_oid = oid.upper()
+
+    conditions: list[str] = ["MaChuSan = ?"]
+    params: list[Any] = [upper_oid]
+    if d_from:
+        conditions.append("NgaySuDung >= ?")
+        params.append(d_from)
+    if d_to:
+        conditions.append("NgaySuDung <= ?")
+        params.append(d_to)
+
+    field_count_sql = "SELECT COUNT(MaSan) AS SoLuongSan FROM v_ai_san_chu_san WHERE MaChuSan = ?"
+    stats_sql = (
+        "SELECT "
+        "COUNT(MaPhieu) AS TongSoPhieu, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai = 'TT01' THEN 1 ELSE 0 END), 0) AS SoPhieuChoDuyet, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai = 'TT02' THEN 1 ELSE 0 END), 0) AS SoPhieuDaDat, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai = 'TT03' THEN 1 ELSE 0 END), 0) AS SoPhieuDaHuy, "
+        "COALESCE(SUM(CASE WHEN XacNhanThanhToan = 1 THEN 1 ELSE 0 END), 0) AS SoPhieuDaThanhToan, "
+        "COALESCE(SUM(CASE WHEN MaTrangThai != 'TT03' THEN TongTien ELSE 0 END), 0) AS TongTienHieuLuc, "
+        "COALESCE(SUM(CASE WHEN XacNhanThanhToan = 1 THEN TongTien ELSE 0 END), 0) AS TongTienDaThanhToan "
+        f"FROM v_ai_phieu_dat_chu_san WHERE {' AND '.join(conditions)}"
+    )
+    with ai_readonly_connection(db_path) as conn:
+        owner_row = conn.execute(
+            "SELECT MaChuSan, TenChuSan FROM v_ai_chu_san WHERE MaChuSan = ? LIMIT 1",
+            (upper_oid,),
+        ).fetchone()
+        if owner_row is None:
+            return None
+        field_cnt = conn.execute(field_count_sql, (upper_oid,)).fetchone()
+        stats_row = conn.execute(stats_sql, params).fetchone()
+
+    result = _compact_dict(dict(stats_row))
+    result["MaChuSan"] = str(owner_row["MaChuSan"])
+    result["TenChuSan"] = str(owner_row["TenChuSan"])
+    result["SoLuongSan"] = int(field_cnt["SoLuongSan"]) if field_cnt is not None else 0
+    return result
