@@ -2,21 +2,271 @@ const chatBox = document.getElementById("chatBox");
 const userInput = document.getElementById("userInput");
 const sendBtn = document.getElementById("sendBtn");
 const sidebar = document.getElementById("sidebar");
+const roleSelect = document.getElementById("roleSelect");
+const adminRoleOption = document.getElementById("adminRoleOption");
+const customerIdInput = document.getElementById("customerIdInput");
+const ownerIdInput = document.getElementById("ownerIdInput");
+const adminAuthBtn = document.getElementById("adminAuthBtn");
+const adminLoginModal = document.getElementById("adminLoginModal");
+const adminUsernameInput = document.getElementById("adminUsername");
+const adminPasswordInput = document.getElementById("adminPassword");
+const adminLoginError = document.getElementById("adminLoginError");
+const adminLoginSubmit = document.getElementById("adminLoginSubmit");
+const initTimeEl = document.getElementById("initTime");
+const welcomeBanner = document.getElementById("welcomeBanner");
+const initialGreeting = document.getElementById("initialGreeting");
+
+const SOURCES_MARKER = "\n\nNguồn:\n";
+const CUSTOMER_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+const NUMERIC_CELL_RE = /^-?[\d.,]+(?:\s*(?:đ|vnđ|%|buổi))?$/i;
+const MAX_HISTORY_MESSAGES = 12;
+const MAX_HISTORY_ITEM_CHARS = 1500;
 
 let history = [];
+let lastCommittedCustomerId = customerIdInput.value.trim().toUpperCase() || "KH001";
+let lastCommittedOwnerId = ownerIdInput.value.trim().toUpperCase() || "MCS01";
+let previousRole = roleSelect.value;
+let adminSession = null; // { ma_admin, quyen, role } | null
+
+if (typeof window.marked !== "undefined" && typeof window.marked.setOptions === "function") {
+  window.marked.setOptions({ gfm: true, breaks: true });
+}
 
 function getCurrentTime() {
   const now = new Date();
   return now.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 }
 
-document.getElementById("initTime").textContent = getCurrentTime();
+initTimeEl.textContent = getCurrentTime();
 
 function toggleSidebar() {
   sidebar.classList.toggle("collapsed");
 }
 
-function appendMessage(text, role) {
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderInlineMarkdownFallback(escapedLine) {
+  return escapedLine
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+}
+
+function renderMarkdownTableFallback(tableLines) {
+  if (tableLines.length < 2) return "";
+  const parseRow = (line) =>
+    line
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split(/(?<!\\)\|/)
+      .map((cell) => cell.replace(/\\\|/g, "|").trim());
+
+  const headers = parseRow(tableLines[0]);
+  const bodyRows = tableLines.slice(2).map(parseRow);
+  const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdownFallback(h)}</th>`).join("")}</tr></thead>`;
+  const tbody = `<tbody>${bodyRows
+    .map(
+      (row) =>
+        `<tr>${headers
+          .map((_, idx) => `<td>${renderInlineMarkdownFallback(row[idx] ?? "")}</td>`)
+          .join("")}</tr>`
+    )
+    .join("")}</tbody>`;
+  return `<table>${thead}${tbody}</table>`;
+}
+
+function renderSafeMarkdownFallback(rawText) {
+  const lines = escapeHtml(rawText).split(/\r?\n/);
+  const blocks = [];
+  let inUl = false;
+  let inOl = false;
+
+  function closeLists() {
+    if (inUl) {
+      blocks.push("</ul>");
+      inUl = false;
+    }
+    if (inOl) {
+      blocks.push("</ol>");
+      inOl = false;
+    }
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (
+      trimmed.startsWith("|") &&
+      i + 1 < lines.length &&
+      /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())
+    ) {
+      closeLists();
+      const tblLines = [line, lines[i + 1]];
+      i += 2;
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        tblLines.push(lines[i]);
+        i += 1;
+      }
+      i -= 1;
+      blocks.push(renderMarkdownTableFallback(tblLines));
+      continue;
+    }
+
+    const ulMatch = line.match(/^\s*[-*•]\s+(.+)$/);
+    const olMatch = line.match(/^\s*\d+[.)]\s+(.+)$/);
+
+    if (ulMatch) {
+      if (inOl) {
+        blocks.push("</ol>");
+        inOl = false;
+      }
+      if (!inUl) {
+        blocks.push("<ul>");
+        inUl = true;
+      }
+      blocks.push(`<li>${renderInlineMarkdownFallback(ulMatch[1])}</li>`);
+      continue;
+    }
+
+    if (olMatch) {
+      if (inUl) {
+        blocks.push("</ul>");
+        inUl = false;
+      }
+      if (!inOl) {
+        blocks.push("<ol>");
+        inOl = true;
+      }
+      blocks.push(`<li>${renderInlineMarkdownFallback(olMatch[1])}</li>`);
+      continue;
+    }
+
+    closeLists();
+
+    if (!trimmed) {
+      blocks.push('<div class="md-spacer"></div>');
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^#{1,3}\s+(.+)$/);
+    const quoteMatch = trimmed.match(/^&gt;\s+(.+)$/);
+    if (headingMatch) {
+      blocks.push(`<p class="md-heading">${renderInlineMarkdownFallback(headingMatch[1])}</p>`);
+    } else if (quoteMatch) {
+      blocks.push(`<blockquote>${renderInlineMarkdownFallback(quoteMatch[1])}</blockquote>`);
+    } else {
+      blocks.push(`<p>${renderInlineMarkdownFallback(line)}</p>`);
+    }
+  }
+
+  closeLists();
+  return blocks.join("");
+}
+
+function renderMarkdownToHtml(rawText) {
+  if (typeof window.marked !== "undefined" && typeof window.marked.parse === "function") {
+    const rawHtml = window.marked.parse(String(rawText || ""));
+    if (typeof window.DOMPurify !== "undefined" && typeof window.DOMPurify.sanitize === "function") {
+      return window.DOMPurify.sanitize(rawHtml, {
+        USE_PROFILES: { html: true },
+      });
+    }
+    // If DOMPurify CDN failed to load, use escaped fallback to stay strictly XSS-safe
+    return renderSafeMarkdownFallback(rawText);
+  }
+  return renderSafeMarkdownFallback(rawText);
+}
+
+function enhanceRenderedTables(containerEl) {
+  const tables = containerEl.querySelectorAll("table");
+  tables.forEach((table) => {
+    table.classList.add("sql-table");
+    const cells = table.querySelectorAll("tbody td");
+    cells.forEach((td) => {
+      const val = td.textContent.trim();
+      if (val && val !== "—" && NUMERIC_CELL_RE.test(val)) {
+        td.classList.add("num-cell");
+      }
+    });
+
+    if (!table.parentElement || !table.parentElement.classList.contains("table-scroll")) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "table-scroll";
+      table.parentNode.insertBefore(wrapper, table);
+      wrapper.appendChild(table);
+    }
+  });
+}
+
+function containsMarkdownTable(text) {
+  return /\n?\|.+\|\s*\r?\n\|[\s:|-]+\|/.test(String(text || ""));
+}
+
+function splitReplyAndSources(text) {
+  const raw = String(text || "");
+  const idx = raw.indexOf(SOURCES_MARKER);
+  if (idx === -1) {
+    return { body: raw.trim(), sources: [] };
+  }
+  const body = raw.slice(0, idx).trim();
+  const sources = raw
+    .slice(idx + SOURCES_MARKER.length)
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^[-•*]\s*/, ""))
+    .filter(Boolean);
+  return { body, sources };
+}
+
+function buildAuthContext() {
+  const role = roleSelect.value;
+  if (role === "admin") {
+    return { role: adminSession ? adminSession.role : "admin" };
+  }
+  if (role === "customer") {
+    const cid = customerIdInput.value.trim().toUpperCase();
+    return { role: "customer", customer_id: cid };
+  }
+  if (role === "chu_san") {
+    const oid = ownerIdInput.value.trim().toUpperCase();
+    return { role: "chu_san", ma_chu_san: oid };
+  }
+  return { role: "guest" };
+}
+
+function getRoleDescription() {
+  const role = roleSelect.value;
+  if (role === "admin") {
+    return adminSession ? `${adminSession.quyen} (${adminSession.ma_admin})` : "Quản trị (Admin)";
+  }
+  if (role === "customer") {
+    const cid = customerIdInput.value.trim().toUpperCase() || "KH001";
+    return `Khách hàng (${cid})`;
+  }
+  if (role === "chu_san") {
+    const oid = ownerIdInput.value.trim().toUpperCase() || "MCS01";
+    return `Chủ sân (${oid})`;
+  }
+  return "Khách vãng lai";
+}
+
+function appendSystemNotice(text) {
+  const notice = document.createElement("div");
+  notice.className = "system-notice";
+  notice.textContent = text;
+  chatBox.appendChild(notice);
+  chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+function appendMessage(text, role, tables = []) {
   const row = document.createElement("div");
   row.className = `message-row ${role}`;
 
@@ -29,7 +279,61 @@ function appendMessage(text, role) {
 
   const bubble = document.createElement("div");
   bubble.className = "bubble";
-  bubble.textContent = text;
+
+  if (role === "assistant") {
+    const { body, sources } = splitReplyAndSources(text);
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "md-body";
+    bodyEl.innerHTML = renderMarkdownToHtml(body);
+    enhanceRenderedTables(bodyEl);
+    bubble.appendChild(bodyEl);
+
+    const hasInlineTable = containsMarkdownTable(body);
+    if (!hasInlineTable && Array.isArray(tables) && tables.length > 0) {
+      for (const tbl of tables) {
+        if (!tbl || !tbl.markdown) continue;
+        const card = document.createElement("div");
+        card.className = "sql-table-card";
+
+        if (tbl.title) {
+          const titleEl = document.createElement("div");
+          titleEl.className = "sql-table-title";
+          titleEl.textContent = tbl.title;
+          card.appendChild(titleEl);
+        }
+
+        const tableContent = document.createElement("div");
+        tableContent.className = "sql-table-body";
+        tableContent.innerHTML = renderMarkdownToHtml(tbl.markdown);
+        enhanceRenderedTables(tableContent);
+        card.appendChild(tableContent);
+        bubble.appendChild(card);
+      }
+    }
+
+    if (sources.length > 0) {
+      const sourcesBox = document.createElement("div");
+      sourcesBox.className = "sources-box";
+
+      const title = document.createElement("div");
+      title.className = "sources-title";
+      title.textContent = "Nguồn tham khảo";
+      sourcesBox.appendChild(title);
+
+      const list = document.createElement("ul");
+      list.className = "sources-list";
+      for (const src of sources) {
+        const li = document.createElement("li");
+        li.textContent = src;
+        list.appendChild(li);
+      }
+      sourcesBox.appendChild(list);
+      bubble.appendChild(sourcesBox);
+    }
+  } else {
+    bubble.textContent = text;
+  }
+
   row.appendChild(bubble);
 
   if (role === "user") {
@@ -58,9 +362,192 @@ function appendTypingIndicator() {
   return row;
 }
 
-function clearChat() {
+function clearChat(noticeText = "") {
   history = [];
-  location.reload();
+  const keepNodes = new Set([welcomeBanner, initTimeEl, initialGreeting]);
+  Array.from(chatBox.children).forEach((child) => {
+    if (!keepNodes.has(child)) {
+      child.remove();
+    }
+  });
+  initTimeEl.textContent = getCurrentTime();
+  if (noticeText) {
+    appendSystemNotice(noticeText);
+  }
+  chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+function syncRoleUI() {
+  const isCustomer = roleSelect.value === "customer";
+  const isOwner = roleSelect.value === "chu_san";
+  customerIdInput.classList.toggle("hidden", !isCustomer);
+  ownerIdInput.classList.toggle("hidden", !isOwner);
+  if (isCustomer && !customerIdInput.value.trim()) {
+    customerIdInput.value = "KH001";
+  }
+  if (isOwner && !ownerIdInput.value.trim()) {
+    ownerIdInput.value = "MCS01";
+  }
+
+  if (adminSession) {
+    adminRoleOption.textContent = `${adminSession.quyen} (${adminSession.ma_admin})`;
+    adminAuthBtn.textContent = `Đăng xuất (${adminSession.ma_admin})`;
+    adminAuthBtn.classList.add("logged-in");
+  } else {
+    adminRoleOption.textContent = "Quản trị (Admin)";
+    adminAuthBtn.textContent = "Đăng nhập Admin";
+    adminAuthBtn.classList.remove("logged-in");
+  }
+}
+
+function openAdminLoginModal() {
+  adminLoginError.textContent = "";
+  adminLoginError.classList.add("hidden");
+  adminPasswordInput.value = "";
+  adminLoginModal.classList.remove("hidden");
+  setTimeout(() => adminUsernameInput.focus(), 30);
+}
+
+function closeAdminLoginModal() {
+  adminLoginModal.classList.add("hidden");
+  if (!adminSession && roleSelect.value === "admin") {
+    roleSelect.value = previousRole === "admin" ? "guest" : previousRole;
+    syncRoleUI();
+  }
+}
+
+async function handleAdminAuthClick() {
+  if (!adminSession) {
+    openAdminLoginModal();
+    return;
+  }
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch (err) {
+    // Ignore network error during local logout cleanup
+  }
+  adminSession = null;
+  if (roleSelect.value === "admin") {
+    roleSelect.value = "guest";
+    previousRole = "guest";
+  }
+  syncRoleUI();
+  clearChat("Đã đăng xuất tài khoản Admin — lịch sử hội thoại đã được làm mới.");
+}
+
+async function submitAdminLogin(e) {
+  e.preventDefault();
+  const maAdmin = adminUsernameInput.value.trim();
+  const matKhau = adminPasswordInput.value;
+  if (!maAdmin || !matKhau) return;
+
+  adminLoginSubmit.disabled = true;
+  adminLoginError.classList.add("hidden");
+
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ma_admin: maAdmin, mat_khau: matKhau }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      adminLoginError.textContent = data.detail || "Đăng nhập thất bại.";
+      adminLoginError.classList.remove("hidden");
+      return;
+    }
+    adminSession = {
+      ma_admin: data.ma_admin,
+      quyen: data.quyen,
+      role: data.role,
+    };
+    roleSelect.value = "admin";
+    previousRole = "admin";
+    adminLoginModal.classList.add("hidden");
+    adminPasswordInput.value = "";
+    syncRoleUI();
+    clearChat(`Đã đăng nhập ${adminSession.quyen} (${adminSession.ma_admin}) — lịch sử hội thoại đã được làm mới.`);
+  } catch (err) {
+    adminLoginError.textContent = "Không kết nối được tới máy chủ xác thực.";
+    adminLoginError.classList.remove("hidden");
+  } finally {
+    adminLoginSubmit.disabled = false;
+  }
+}
+
+async function restoreAdminSession() {
+  try {
+    const res = await fetch("/api/auth/me");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.authenticated) {
+      adminSession = {
+        ma_admin: data.ma_admin,
+        quyen: data.quyen,
+        role: data.role,
+      };
+      roleSelect.value = "admin";
+      previousRole = "admin";
+      syncRoleUI();
+    }
+  } catch (err) {
+    // Ignore when backend is unreachable on initial paint
+  }
+}
+
+roleSelect.addEventListener("change", () => {
+  if (roleSelect.value === "admin" && !adminSession) {
+    openAdminLoginModal();
+    return;
+  }
+  previousRole = roleSelect.value;
+  syncRoleUI();
+  if (roleSelect.value === "customer") {
+    lastCommittedCustomerId = customerIdInput.value.trim().toUpperCase() || "KH001";
+    customerIdInput.value = lastCommittedCustomerId;
+  } else if (roleSelect.value === "chu_san") {
+    lastCommittedOwnerId = ownerIdInput.value.trim().toUpperCase() || "MCS01";
+    ownerIdInput.value = lastCommittedOwnerId;
+  }
+  clearChat(`Đã chuyển sang vai trò ${getRoleDescription()} — lịch sử hội thoại đã được làm mới.`);
+});
+
+customerIdInput.addEventListener("change", () => {
+  const normalized = customerIdInput.value.trim().toUpperCase();
+  customerIdInput.value = normalized;
+  if (roleSelect.value === "customer" && normalized && normalized !== lastCommittedCustomerId) {
+    lastCommittedCustomerId = normalized;
+    clearChat(`Đã chuyển sang ${getRoleDescription()} — lịch sử hội thoại đã được làm mới.`);
+  }
+});
+
+ownerIdInput.addEventListener("change", () => {
+  const normalized = ownerIdInput.value.trim().toUpperCase();
+  ownerIdInput.value = normalized;
+  if (roleSelect.value === "chu_san" && normalized && normalized !== lastCommittedOwnerId) {
+    lastCommittedOwnerId = normalized;
+    clearChat(`Đã chuyển sang ${getRoleDescription()} — lịch sử hội thoại đã được làm mới.`);
+  }
+});
+
+adminLoginModal.addEventListener("click", (e) => {
+  if (e.target === adminLoginModal) {
+    closeAdminLoginModal();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !adminLoginModal.classList.contains("hidden")) {
+    closeAdminLoginModal();
+  }
+});
+
+function setBusyState(busy) {
+  sendBtn.disabled = busy;
+  roleSelect.disabled = busy;
+  customerIdInput.disabled = busy;
+  ownerIdInput.disabled = busy;
+  adminAuthBtn.disabled = busy;
 }
 
 function sendQuickQuestion(question) {
@@ -74,10 +561,43 @@ async function sendMessage(e) {
   const text = userInput.value.trim();
   if (!text || sendBtn.disabled) return;
 
+  if (roleSelect.value === "admin" && !adminSession) {
+    openAdminLoginModal();
+    return;
+  }
+
+  const authContext = buildAuthContext();
+  if (authContext && authContext.role === "customer") {
+    if (!CUSTOMER_ID_PATTERN.test(authContext.customer_id)) {
+      appendMessage("Vui lòng nhập mã khách hàng hợp lệ (VD: KH001).", "error");
+      customerIdInput.focus();
+      return;
+    }
+    customerIdInput.value = authContext.customer_id;
+    if (authContext.customer_id !== lastCommittedCustomerId) {
+      lastCommittedCustomerId = authContext.customer_id;
+      clearChat(`Đã chuyển sang ${getRoleDescription()} — lịch sử hội thoại đã được làm mới.`);
+    }
+  } else if (authContext && authContext.role === "chu_san") {
+    if (!CUSTOMER_ID_PATTERN.test(authContext.ma_chu_san)) {
+      appendMessage("Vui lòng nhập mã chủ sân hợp lệ (VD: MCS01).", "error");
+      ownerIdInput.focus();
+      return;
+    }
+    ownerIdInput.value = authContext.ma_chu_san;
+    if (authContext.ma_chu_san !== lastCommittedOwnerId) {
+      lastCommittedOwnerId = authContext.ma_chu_san;
+      clearChat(`Đã chuyển sang ${getRoleDescription()} — lịch sử hội thoại đã được làm mới.`);
+    }
+  }
+
   appendMessage(text, "user");
-  history.push({ role: "user", content: text });
+  history.push({ role: "user", content: text.slice(0, 3800) });
+  if (history.length > MAX_HISTORY_MESSAGES + 1) {
+    history = history.slice(-(MAX_HISTORY_MESSAGES + 1));
+  }
   userInput.value = "";
-  sendBtn.disabled = true;
+  setBusyState(true);
 
   const loadingRow = appendTypingIndicator();
 
@@ -85,18 +605,33 @@ async function sendMessage(e) {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: history }),
+      body: JSON.stringify({
+        messages: history.slice(-(MAX_HISTORY_MESSAGES + 1)),
+        auth_context: authContext,
+      }),
     });
 
     const data = await res.json();
     loadingRow.remove();
 
     if (!res.ok) {
+      if (res.status === 401 && roleSelect.value === "admin") {
+        adminSession = null;
+        syncRoleUI();
+        openAdminLoginModal();
+      }
       appendMessage(data.detail || "Đã xảy ra lỗi khi gọi AI.", "error");
       history.pop();
     } else {
-      appendMessage(data.reply, "assistant");
-      history.push({ role: "assistant", content: data.reply });
+      const reply = data.reply || "";
+      const tables = Array.isArray(data.tables) ? data.tables : [];
+      appendMessage(reply, "assistant", tables);
+      const { body } = splitReplyAndSources(reply);
+      const compactAssistant = (body || reply).slice(0, MAX_HISTORY_ITEM_CHARS);
+      history.push({ role: "assistant", content: compactAssistant });
+      if (history.length > MAX_HISTORY_MESSAGES) {
+        history = history.slice(-MAX_HISTORY_MESSAGES);
+      }
     }
   } catch (err) {
     loadingRow.remove();
@@ -106,7 +641,10 @@ async function sendMessage(e) {
     );
     history.pop();
   } finally {
-    sendBtn.disabled = false;
+    setBusyState(false);
     userInput.focus();
   }
 }
+
+syncRoleUI();
+restoreAdminSession();

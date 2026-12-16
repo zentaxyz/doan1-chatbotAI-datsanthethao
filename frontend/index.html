@@ -97,7 +97,41 @@
           <p>Hỏi đáp giá sân, lịch trống & nội quy tức thì</p>
         </div>
       </div>
-      <button class="reset-btn" onclick="clearChat()">Làm mới</button>
+      <div class="topbar-actions">
+        <div class="role-switcher" aria-label="Chọn vai trò phiên chat">
+          <label for="roleSelect" class="role-label">Vai trò:</label>
+          <select id="roleSelect" class="role-select">
+            <option value="guest" selected>Khách vãng lai</option>
+            <option value="customer">Khách hàng</option>
+            <option value="chu_san">Chủ sân</option>
+            <option value="admin" id="adminRoleOption">Quản trị (Admin)</option>
+          </select>
+          <input
+            id="customerIdInput"
+            class="customer-id-input hidden"
+            type="text"
+            value="KH001"
+            maxlength="32"
+            placeholder="Mã KH (VD: KH001)"
+            aria-label="Mã khách hàng"
+            autocomplete="off"
+          />
+          <input
+            id="ownerIdInput"
+            class="customer-id-input hidden"
+            type="text"
+            value="MCS01"
+            maxlength="32"
+            placeholder="Mã chủ sân (VD: MCS01)"
+            aria-label="Mã chủ sân"
+            autocomplete="off"
+          />
+        </div>
+        <button id="adminAuthBtn" class="auth-btn" type="button" onclick="handleAdminAuthClick()">
+          Đăng nhập Admin
+        </button>
+        <button class="reset-btn" type="button" onclick="clearChat()">Làm mới</button>
+      </div>
     </header>
 
     <!-- KHU VỰC HIỂN THỊ TIN NHẮN -->
@@ -119,7 +153,7 @@
 
       <div class="timestamp" id="initTime"></div>
 
-      <div class="message-row assistant">
+      <div class="message-row assistant" id="initialGreeting">
         <div class="avatar bot-avatar">AI</div>
         <div class="bubble">Chào bạn! Tôi là trợ lý ảo <strong>SportAI</strong>. Bạn đang muốn tìm sân bóng đá, cầu lông hay pickleball cho khung giờ nào?</div>
       </div>
@@ -146,6 +180,34 @@
     </div>
   </main>
 
+  <!-- MODAL ĐĂNG NHẬP ADMIN -->
+  <div id="adminLoginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="adminModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="adminModalTitle">Đăng nhập Quản trị (Admin)</h3>
+        <button type="button" class="modal-close" onclick="closeAdminLoginModal()" aria-label="Đóng">&times;</button>
+      </div>
+      <p class="modal-desc">Xác thực bằng tài khoản trong bảng <strong>Admin</strong> để sử dụng quyền tra cứu toàn hệ thống.</p>
+      <form id="adminLoginForm" onsubmit="submitAdminLogin(event)">
+        <div class="form-group">
+          <label for="adminUsername">Mã Admin</label>
+          <input id="adminUsername" type="text" placeholder="VD: Admin1" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="adminPassword">Mật khẩu</label>
+          <input id="adminPassword" type="password" placeholder="Nhập mật khẩu" autocomplete="current-password" required />
+        </div>
+        <div id="adminLoginError" class="modal-error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" onclick="closeAdminLoginModal()">Hủy</button>
+          <button type="submit" id="adminLoginSubmit" class="btn-primary">Đăng nhập</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
   <script src="/static/script.js"></script>
 </body>
 </html>
