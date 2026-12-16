@@ -27,11 +27,14 @@ _TRAILING_PUNCT_RE = re.compile(r"[\s?!.,]+$")
 _SCAN_BATCH_SIZE = 200
 
 _CHU_SAN_RE = re.compile(
-    r"(?:\bchủ sân\b|\bđối soát\b|\bhoa hồng\b|\bniêm yết\b|\bkhóa khung giờ\b)",
+    r"(?:\bchủ sân\b|\bđối soát\b|\bhoa hồng\b|\bniêm yết\b|\bkhóa khung giờ\b|"
+    r"quản lý nhiều sân|sân gặp sự cố|hủy đơn sát giờ|bồi thường cho khách hàng|"
+    r"quảng bá|thu hút khách hàng|trở thành chủ sân|xác minh quyền quản lý sân|xét duyệt)",
     re.IGNORECASE,
 )
 _KHACH_HANG_RE = re.compile(
-    r"(?:\bkhách hàng\b|\bngười chơi\b|\bkhách đặt\b)",
+    r"(?:\bkhách hàng\b|\bngười chơi\b|\bkhách đặt\b|"
+    r"đặt cọc|đến muộn|không thể đến sân|hoàn lại tiền|chờ xác nhận|đơn đặt sân của tôi)",
     re.IGNORECASE,
 )
 
@@ -301,11 +304,20 @@ class HybridResponseCache:
                 return
         logger.warning("Redis %s failed: %s", op, exc)
 
-    def _exact_key(self, normalized: str) -> str:
-        return f"{self.config.exact_prefix}{self.config.version_tag}:{_query_hash(normalized)}"
+    def _scope_version_tag(self, scope: str | None = None) -> str:
+        """Isolate L1/L2 cache namespaces per scope while keeping ``scope=None`` unchanged."""
+        if not scope:
+            return self.config.version_tag
+        cleaned = re.sub(r"[^a-z0-9_]+", "_", str(scope).strip().lower()).strip("_")
+        if not cleaned:
+            return self.config.version_tag
+        return f"{self.config.version_tag}__{cleaned}"
 
-    def _semantic_key(self, normalized: str) -> str:
-        return f"{self.config.semantic_prefix}{self.config.version_tag}:{_query_hash(normalized)}"
+    def _exact_key(self, normalized: str, scope: str | None = None) -> str:
+        return f"{self.config.exact_prefix}{self._scope_version_tag(scope)}:{_query_hash(normalized)}"
+
+    def _semantic_key(self, normalized: str, scope: str | None = None) -> str:
+        return f"{self.config.semantic_prefix}{self._scope_version_tag(scope)}:{_query_hash(normalized)}"
 
     def _get_embedder(self) -> Any:
         """Lazily reuse the existing ONNX E5 singleton (never loads a second model copy)."""
@@ -494,16 +506,17 @@ class HybridResponseCache:
         matched_query = str(data.get("query") or "")
         return answer, sources, matched_query
 
-    def _build_semantic_filter(self, audience: str) -> str:
-        ver = self.config.version_tag
+    def _build_semantic_filter(self, audience: str, scope: str | None = None) -> str:
+        ver = self._scope_version_tag(scope)
         if audience == "chu_san":
-            return f"(@version:{{{ver}}} @audience:{{chu_san|chung}})"
+            # Strictly isolate owner queries from generic/customer entries
+            return f"(@version:{{{ver}}} @audience:{{chu_san}})"
         if audience == "khach_hang":
             return f"(@version:{{{ver}}} @audience:{{khach_hang|chung}})"
-        return f"(@version:{{{ver}}})"
+        return f"(@version:{{{ver}}} @audience:{{chung|khach_hang}})"
 
     def _get_semantic(
-        self, normalized: str, audience: str
+        self, normalized: str, audience: str, scope: str | None = None
     ) -> tuple[str | None, list[str] | None, str | None, float | None, bytes | None]:
         if not self.semantic_enabled or self.circuit_open or not self._ensure_semantic_index():
             return None, None, None, None, None
@@ -512,7 +525,7 @@ class HybridResponseCache:
         if vec_bytes is None:
             return None, None, None, None, None
 
-        pre_filter = self._build_semantic_filter(audience)
+        pre_filter = self._build_semantic_filter(audience, scope=scope)
         knn_query = f"{pre_filter}=>[KNN 1 @embedding $vec AS score]"
 
         timeout_ms = str(max(50, int(self.config.socket_timeout * 1000)))
@@ -560,8 +573,10 @@ class HybridResponseCache:
             return None, None, None, None, vec_bytes
         doc_key, doc = parsed
 
-        # Defensive audience mismatch guard
+        # Defensive audience mismatch guard (strictly isolate chu_san from chung/khach_hang)
         doc_audience = doc.get("audience", "chung") or "chung"
+        if (audience == "chu_san") != (doc_audience == "chu_san"):
+            return None, None, None, None, vec_bytes
         if audience != "chung" and doc_audience != "chung" and audience != doc_audience:
             return None, None, None, None, vec_bytes
 
@@ -584,7 +599,7 @@ class HybridResponseCache:
         matched_query = doc.get("query", "")
         return answer, sources, matched_query, similarity, vec_bytes
 
-    def get(self, query: str) -> CacheLookupResult:
+    def get(self, query: str, *, scope: str | None = None) -> CacheLookupResult:
         """Check L1 Exact -> L2 Semantic cache. Always fails gracefully on Redis errors."""
         started = time.perf_counter()
         if not self.enabled:
@@ -599,7 +614,7 @@ class HybridResponseCache:
             self._inc_stat("misses")
             return CacheLookupResult(hit=False, hit_type="miss", latency_ms=0.0)
 
-        exact_key = self._exact_key(normalized)
+        exact_key = self._exact_key(normalized, scope=scope)
         exact_hit = self._get_exact(exact_key)
         if exact_hit is not None:
             answer, sources, matched_query = exact_hit
@@ -619,7 +634,7 @@ class HybridResponseCache:
 
         audience = detect_query_audience(normalized)
         sem_answer, sem_sources, sem_query, similarity, vec_bytes = self._get_semantic(
-            normalized, audience
+            normalized, audience, scope=scope
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
         self._inc_stat("total_lookup_ms", latency_ms)
@@ -666,6 +681,7 @@ class HybridResponseCache:
         sources: Sequence[str] = (),
         *,
         query_vector_bytes: bytes | None = None,
+        scope: str | None = None,
     ) -> bool:
         """Write a validated static RAG response into L1 Exact and L2 Semantic caches."""
         if not self.enabled:
@@ -680,7 +696,7 @@ class HybridResponseCache:
             return False
 
         clean_sources = list(dict.fromkeys(str(s).strip() for s in sources if str(s).strip()))
-        exact_key = self._exact_key(normalized)
+        exact_key = self._exact_key(normalized, scope=scope)
         l1_ok = self._set_exact(exact_key, query.strip(), clean_answer, clean_sources)
 
         l2_ok = False
@@ -695,8 +711,9 @@ class HybridResponseCache:
                 else self._embed_query_bytes(normalized)
             )
             if vec_bytes is not None:
-                sem_key = self._semantic_key(normalized)
+                sem_key = self._semantic_key(normalized, scope=scope)
                 audience = detect_query_audience(normalized)
+                ver_tag = self._scope_version_tag(scope)
                 try:
                     pipe = self._client.pipeline(transaction=False)
                     pipe.hset(
@@ -708,7 +725,7 @@ class HybridResponseCache:
                                 clean_sources, ensure_ascii=False
                             ).encode("utf-8"),
                             "audience": audience.encode("utf-8"),
-                            "version": self.config.version_tag.encode("utf-8"),
+                            "version": ver_tag.encode("utf-8"),
                             "created_at": str(time.time()).encode("utf-8"),
                             "embedding": vec_bytes,
                         },
