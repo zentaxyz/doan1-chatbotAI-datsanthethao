@@ -175,9 +175,67 @@ SEARCH_CUSTOMER_TOOL = {
     },
 }
 
+GET_OWNER_INFO_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_owner_info",
+        "description": (
+            "Công cụ nội bộ dành riêng cho CHỦ SÂN đã đăng nhập để tra cứu dữ liệu thuộc phạm vi quản lý của chính mình: "
+            "thông tin hồ sơ cá nhân chủ sân (`action='profile'`), danh sách sân thuộc quản lý (`action='fields'`), "
+            "lịch đặt sân của các sân mình sở hữu (`action='bookings'`), chi tiết 1 phiếu đặt thuộc sân của mình (`action='detail'`), "
+            "hoặc thống kê doanh thu/số phiếu (`action='stats'`). "
+            "Mã chủ sân luôn do hệ thống xác thực tự áp đặt, không cần truyền mã chủ sân."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["profile", "fields", "bookings", "detail", "stats"],
+                    "description": (
+                        "Chế độ: profile (hồ sơ chủ sân), fields (danh sách sân của chủ sân), "
+                        "bookings (phiếu đặt sân của các sân mình sở hữu), detail (chi tiết 1 phiếu), "
+                        "stats (thống kê số phiếu và doanh thu)."
+                    ),
+                },
+                "keyword": {
+                    "type": "string",
+                    "description": "Từ khóa lọc tên sân/địa chỉ khi action='fields'.",
+                },
+                "field_id": {
+                    "type": "string",
+                    "description": "Mã sân hoặc tên sân để lọc khi action='bookings'.",
+                },
+                "booking_id": {
+                    "type": "string",
+                    "description": "Mã phiếu đặt sân (vd PD007), bắt buộc khi action='detail'.",
+                },
+                "status": {
+                    "type": "string",
+                    "description": "Lọc theo trạng thái sân hoặc trạng thái phiếu.",
+                },
+                "date_from": {
+                    "type": "string",
+                    "description": "Ngày sử dụng từ (YYYY-MM-DD).",
+                },
+                "date_to": {
+                    "type": "string",
+                    "description": "Ngày sử dụng đến (YYYY-MM-DD).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Số bản ghi tối đa trả về (mặc định 5, tối đa 10).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+}
+
 TOOLS = [
     SEARCH_KNOWLEDGE_TOOL,
     SEARCH_FIELDS_TOOL,
     GET_BOOKINGS_TOOL,
     SEARCH_CUSTOMER_TOOL,
+    GET_OWNER_INFO_TOOL,
 ]

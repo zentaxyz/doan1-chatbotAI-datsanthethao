@@ -18,6 +18,11 @@ from functions.sql_queries import (
     get_booking_statistics,
     get_customer_bookings,
     get_field_monthly_passes,
+    get_owner_booking_detail,
+    get_owner_bookings,
+    get_owner_fields,
+    get_owner_profile,
+    get_owner_revenue_statistics,
     get_system_booking_statistics,
     get_system_bookings,
     get_upcoming_events,
@@ -33,11 +38,13 @@ MAX_TOP_K = 10
 VALID_AUDIENCES = {"khach_hang", "chu_san", "chung"}
 SOURCES_DELIMITER = "\n\n__SOURCES__\n"
 
-VALID_ROLES = {"customer", "staff", "admin"}
+VALID_ROLES = {"customer", "chu_san", "staff", "admin"}
 PRIVILEGED_ROLES = {"staff", "admin"}
 VALID_BOOKING_ACTIONS = {"history", "detail", "stats", "availability"}
 VALID_FIELD_MODES = {"fields", "field_types", "passes", "events"}
+VALID_OWNER_ACTIONS = {"profile", "fields", "bookings", "detail", "stats"}
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_OWNER_CODE_RE = re.compile(r"\b(MCS\d+)\b", re.IGNORECASE)
 
 _TRUE_STRINGS = {"true", "1", "yes", "y", "có", "co", "on"}
 _FALSE_STRINGS = {"false", "0", "no", "n", "không", "khong", "off", ""}
@@ -158,17 +165,27 @@ def _reject_unknown_args(args: dict[str, Any], allowed: set[str]) -> None:
 
 
 def _extract_auth(auth_context: dict[str, Any] | None) -> tuple[str, str | None] | None:
-    """Validate auth_context fail-closed; returns ``(role, customer_id)`` or ``None``."""
+    """Validate auth_context fail-closed; returns ``(role, actor_id)`` or ``None``."""
     if not isinstance(auth_context, dict):
         return None
     role = str(auth_context.get("role") or "").strip().lower()
+    if role == "owner":
+        role = "chu_san"
     if role not in VALID_ROLES:
         return None
-    raw_cid = auth_context.get("customer_id")
-    cid = str(raw_cid).strip() if raw_cid is not None and str(raw_cid).strip() else None
-    if role == "customer" and not cid:
-        return None
-    return role, cid
+    if role == "customer":
+        raw_cid = auth_context.get("customer_id")
+        cid = str(raw_cid).strip().upper() if raw_cid is not None and str(raw_cid).strip() else None
+        if not cid:
+            return None
+        return role, cid
+    if role == "chu_san":
+        raw_oid = auth_context.get("ma_chu_san") or auth_context.get("owner_id")
+        oid = str(raw_oid).strip().upper() if raw_oid is not None and str(raw_oid).strip() else None
+        if not oid:
+            return None
+        return role, oid
+    return role, None
 
 
 # --------------------------------------------------------------------------- #
@@ -341,6 +358,43 @@ def _handle_get_bookings(
         clamp=True,
     )
 
+    if role == "chu_san":
+        assert current_cid is not None
+        if req_cid:
+            return _json_error("Chủ sân chỉ có quyền xem dữ liệu đặt sân thuộc các sân của chính mình.")
+        field_filter = _clean_str(args.get("field_id"), field_name="field_id", max_len=100)
+        if action == "history":
+            rows = get_owner_bookings(
+                owner_id=current_cid,
+                field_id=field_filter,
+                status=status,
+                date_from=date_from,
+                date_to=date_to,
+                limit=limit or DEFAULT_LIMIT,
+                db_path=db_path,
+            )
+            return _json_ok(rows, len(rows))
+        if action == "detail":
+            if not booking_id:
+                return _json_error("Thiếu tham số 'booking_id' khi action='detail'.")
+            detail = get_owner_booking_detail(
+                owner_id=current_cid,
+                booking_id=booking_id,
+                db_path=db_path,
+            )
+            if detail is None:
+                return _json_error("Không tìm thấy phiếu đặt sân thuộc phạm vi quản lý của bạn.")
+            return _json_ok(detail, 1)
+        stats = get_owner_revenue_statistics(
+            owner_id=current_cid,
+            date_from=date_from,
+            date_to=date_to,
+            db_path=db_path,
+        )
+        if stats is None:
+            return _json_error("Không tìm thấy thông tin thống kê cho chủ sân này.")
+        return _json_ok(stats, 1)
+
     if role == "customer":
         assert current_cid is not None
         if req_cid and req_cid.casefold() != current_cid.casefold():
@@ -416,6 +470,9 @@ def _handle_search_customer(
         clamp=True,
     )
 
+    if role == "chu_san":
+        return _json_error("Chủ sân không có quyền tra cứu trực tiếp hồ sơ khách hàng toàn hệ thống.")
+
     if role == "customer":
         assert current_cid is not None
         if req_cid and req_cid.casefold() != current_cid.casefold():
@@ -444,10 +501,115 @@ def _handle_search_customer(
     return _json_ok(rows, len(rows))
 
 
+def _handle_get_owner_info(
+    args: dict[str, Any],
+    auth_context: dict[str, Any] | None = None,
+    db_path: str | Path | None = None,
+) -> str:
+    """Strictly scoped owner tool: always resolves ``MaChuSan`` from backend ``auth_context``."""
+    auth = _extract_auth(auth_context)
+    if auth is None or auth[0] != "chu_san" or not auth[1]:
+        return _json_error("Bạn không có quyền truy cập thông tin nội bộ của chủ sân.")
+    current_owner_id = auth[1]
+
+    # Never allow LLM to pass or override ma_chu_san / owner_id
+    if "ma_chu_san" in args or "owner_id" in args:
+        return _json_error(
+            "Bạn chỉ có quyền xem thông tin và doanh thu thuộc phạm vi chủ sân của chính mình."
+        )
+
+    _reject_unknown_args(
+        args,
+        {"action", "keyword", "field_id", "booking_id", "status", "date_from", "date_to", "limit"},
+    )
+    action = (_clean_str(args.get("action"), field_name="action") or "").lower()
+    if action not in VALID_OWNER_ACTIONS:
+        return _json_error(
+            "Tham số 'action' phải là một trong: profile, fields, bookings, detail, stats."
+        )
+
+    keyword = _clean_str(args.get("keyword"), field_name="keyword")
+    field_id = _clean_str(args.get("field_id"), field_name="field_id", max_len=100)
+    booking_id = _clean_str(args.get("booking_id"), field_name="booking_id", max_len=50)
+    status = _clean_str(args.get("status"), field_name="status", max_len=50)
+    date_from = _parse_date(args.get("date_from"), field_name="date_from")
+    date_to = _parse_date(args.get("date_to"), field_name="date_to")
+    if date_from and date_to and date_from > date_to:
+        return _json_error("Tham số 'date_from' không được lớn hơn 'date_to'.")
+
+    for text_val in (keyword, field_id):
+        if text_val:
+            for match in _OWNER_CODE_RE.finditer(text_val):
+                if match.group(1).upper() != current_owner_id:
+                    return _json_error(
+                        "Bạn chỉ có quyền xem thông tin và doanh thu thuộc phạm vi chủ sân của chính mình."
+                    )
+
+    limit = _parse_int(
+        args.get("limit"),
+        field_name="limit",
+        default=DEFAULT_LIMIT,
+        min_value=1,
+        max_value=MAX_LIMIT,
+        clamp=True,
+    )
+
+    if action == "profile":
+        profile = get_owner_profile(owner_id=current_owner_id, db_path=db_path)
+        if profile is None:
+            return _json_error("Không tìm thấy hồ sơ chủ sân.")
+        return _json_ok(profile, 1)
+
+    if action == "fields":
+        rows = get_owner_fields(
+            owner_id=current_owner_id,
+            keyword=keyword,
+            status=status,
+            limit=limit or DEFAULT_LIMIT,
+            db_path=db_path,
+        )
+        return _json_ok(rows, len(rows))
+
+    if action == "bookings":
+        rows = get_owner_bookings(
+            owner_id=current_owner_id,
+            field_id=field_id or keyword,
+            status=status,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit or DEFAULT_LIMIT,
+            db_path=db_path,
+        )
+        return _json_ok(rows, len(rows))
+
+    if action == "detail":
+        if not booking_id:
+            return _json_error("Thiếu tham số 'booking_id' khi action='detail'.")
+        detail = get_owner_booking_detail(
+            owner_id=current_owner_id,
+            booking_id=booking_id,
+            db_path=db_path,
+        )
+        if detail is None:
+            return _json_error("Không tìm thấy phiếu đặt sân thuộc phạm vi quản lý của bạn.")
+        return _json_ok(detail, 1)
+
+    stats = get_owner_revenue_statistics(
+        owner_id=current_owner_id,
+        date_from=date_from,
+        date_to=date_to,
+        db_path=db_path,
+    )
+    if stats is None:
+        return _json_error("Không tìm thấy thống kê doanh thu cho chủ sân này.")
+    return _json_ok(stats, 1)
+
+
 SQL_TOOL_REGISTRY = {
     "search_fields": _handle_search_fields,
     "get_bookings": _handle_get_bookings,
     "search_customer": _handle_search_customer,
+    "get_owner_info": _handle_get_owner_info,
 }
 
 # Bảng ánh xạ tên tool -> hàm xử lý
