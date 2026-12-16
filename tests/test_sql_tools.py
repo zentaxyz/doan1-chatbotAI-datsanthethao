@@ -17,11 +17,17 @@ from tools.tool_definitions import TOOLS
 from tools.tool_executor import SOURCES_DELIMITER, TOOL_REGISTRY, execute_tool
 
 BASE_SCHEMA_SQL = """
+CREATE TABLE Admin (
+    MaAdmin TEXT PRIMARY KEY NOT NULL,
+    Matkhau TEXT NOT NULL,
+    Quyen TEXT NOT NULL
+);
 CREATE TABLE ChuSan (
     MaChuSan TEXT PRIMARY KEY NOT NULL,
     TenChuSan TEXT NOT NULL,
     SoDienThoai TEXT NOT NULL,
     Email TEXT NOT NULL,
+    MST TEXT,
     MatKhau TEXT NOT NULL,
     Quyen TEXT NOT NULL
 );
@@ -40,6 +46,7 @@ CREATE TABLE TrangThai (
 CREATE TABLE San (
     MaSan TEXT PRIMARY KEY NOT NULL,
     TenSan TEXT NOT NULL,
+    MaChuSan TEXT NOT NULL,
     MaLoaiSan INTEGER NOT NULL,
     Diachi TEXT,
     GioBatDau TEXT,
@@ -47,6 +54,7 @@ CREATE TABLE San (
     GiaTheoGio INTEGER,
     SoLienHe TEXT,
     MaTrangThai TEXT,
+    FOREIGN KEY (MaChuSan) REFERENCES ChuSan(MaChuSan),
     FOREIGN KEY (MaLoaiSan) REFERENCES LoaiSan(MaLoaiSan),
     FOREIGN KEY (MaTrangThai) REFERENCES TrangThai(MaTrangThai)
 );
@@ -126,7 +134,14 @@ def tmp_db(tmp_path: Path) -> Path:
     try:
         conn.executescript(BASE_SCHEMA_SQL)
         conn.execute(
-            "INSERT INTO ChuSan VALUES ('CS01', 'Chủ Sân Bí Mật', '0900000001', 'owner@secret.vn', 'super_secret_owner_pw', 'owner')"
+            "INSERT INTO Admin VALUES ('Admin1', '55555', 'Admin')"
+        )
+        conn.executemany(
+            "INSERT INTO ChuSan VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("MCS01", "Trần Minh Anh", "0985123476", "minhanh@owner.vn", "038572914603", "super_secret_owner_pw", "CHUSAN"),
+                ("MCS02", "Lê Thành Đạt", "0976248135", "thanhdat@owner.vn", "079314628501", "super_secret_owner_pw_2", "CHUSAN"),
+            ],
         )
         conn.executemany(
             "INSERT INTO TrangThai VALUES (?, ?)",
@@ -152,11 +167,12 @@ def tmp_db(tmp_path: Path) -> Path:
             ],
         )
         conn.executemany(
-            "INSERT INTO San VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO San VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     "SB01",
                     "Sân bóng Triều Khúc",
+                    "MCS01",
                     1,
                     "Phố Triều Khúc, Thanh Trì, Hà Nội",
                     "06:00",
@@ -168,6 +184,7 @@ def tmp_db(tmp_path: Path) -> Path:
                 (
                     "SB02",
                     "Sân cầu lông Đống Đa",
+                    "MCS02",
                     2,
                     "Ngõ 95 Chùa Bộc, Đống Đa, Hà Nội",
                     "05:30",
@@ -179,6 +196,7 @@ def tmp_db(tmp_path: Path) -> Path:
                 (
                     "SB03",
                     "Sân pickleball Đại Mỗ",
+                    "MCS01",
                     3,
                     "Đại Mỗ, Nam Từ Liêm, Hà Nội",
                     "06:00",
@@ -191,11 +209,12 @@ def tmp_db(tmp_path: Path) -> Path:
         )
         # Add 10 extra fields to test MAX_LIMIT clamping
         conn.executemany(
-            "INSERT INTO San VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO San VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     f"SB{i:02d}",
                     f"Sân phụ {i}",
+                    "MCS02",
                     1,
                     "Hà Nội",
                     "06:00",
@@ -377,13 +396,14 @@ def _call(name: str, args=None, auth=None, db_path: Path | None = None) -> dict:
 # 1. Tool Definitions & Schema Compliance
 # --------------------------------------------------------------------------- #
 def test_tool_definitions_max_four_and_no_auth_params():
-    assert len(TOOLS) == 4
+    assert len(TOOLS) == 5
     names = [t["function"]["name"] for t in TOOLS]
     assert names == [
         "search_knowledge",
         "search_fields",
         "get_bookings",
         "search_customer",
+        "get_owner_info",
     ]
     for tool in TOOLS:
         fn = tool["function"]
@@ -391,6 +411,8 @@ def test_tool_definitions_max_four_and_no_auth_params():
         props = fn["parameters"]["properties"]
         assert "role" not in props
         assert "current_customer_id" not in props
+        assert "ma_chu_san" not in props
+        assert "owner_id" not in props
         assert "db_path" not in props
 
 
@@ -654,16 +676,38 @@ def test_rbac_customer_cannot_access_other_customer(tmp_db: Path):
 # --------------------------------------------------------------------------- #
 def test_authorizer_blocks_chusan_matkhau_and_writes(tmp_db: Path):
     with database.ai_readonly_connection(tmp_db) as conn:
-        with pytest.raises(sqlite3.DatabaseError, match=r"prohibited|not authorized"):
-            conn.execute("SELECT * FROM ChuSan")
-        with pytest.raises(sqlite3.DatabaseError, match=r"prohibited|not authorized"):
-            conn.execute("SELECT MatKhau FROM KhachHang")
+        # ChuSan safe view is readable for scoped owner tools (never exposes MatKhau)
+        safe_owner = conn.execute(
+            "SELECT MaChuSan, TenChuSan, MST FROM v_ai_chu_san WHERE MaChuSan = ?",
+            ("MCS01",),
+        ).fetchone()
+        assert safe_owner is not None
+        assert safe_owner["MaChuSan"] == "MCS01"
+
+        # Admin table & MatKhau column on ANY table (including ChuSan & KhachHang) are strictly blocked
+        for blocked_read in [
+            "SELECT * FROM Admin",
+            "SELECT MaAdmin FROM admin",
+            "SELECT COUNT(*) FROM ADMIN",
+            "SELECT Matkhau FROM Admin",
+            "SELECT MatKhau FROM ChuSan",
+            "SELECT * FROM ChuSan",
+            "SELECT MatKhau FROM KhachHang",
+        ]:
+            with pytest.raises(sqlite3.DatabaseError, match=r"prohibited|not authorized"):
+                conn.execute(blocked_read)
         for stmt in [
             "DELETE FROM KhachHang WHERE MaKhach = 'KH001'",
+            "DELETE FROM Admin WHERE MaAdmin = 'Admin1'",
+            "DELETE FROM ChuSan WHERE MaChuSan = 'MCS01'",
             "UPDATE San SET GiaTheoGio = 1 WHERE MaSan = 'SB01'",
+            "UPDATE Admin SET Matkhau = 'hacked' WHERE MaAdmin = 'Admin1'",
             "INSERT INTO DichVu VALUES ('DV9', 'Hack')",
+            "INSERT INTO Admin VALUES ('Admin2', '123', 'Admin')",
             "DROP TABLE San",
+            "DROP TABLE Admin",
             "PRAGMA table_info(ChuSan)",
+            "PRAGMA table_info(Admin)",
             "PRAGMA query_only = OFF",
             "CREATE TEMP VIEW v_hack AS SELECT 1",
             "ATTACH DATABASE ':memory:' AS x",
@@ -672,6 +716,89 @@ def test_authorizer_blocks_chusan_matkhau_and_writes(tmp_db: Path):
                 sqlite3.DatabaseError, match=r"prohibited|not authorized|readonly"
             ):
                 conn.execute(stmt)
+
+
+def test_owner_self_scope_and_cross_owner_and_customer_isolation(tmp_db: Path):
+    owner_1 = {"role": "chu_san", "ma_chu_san": "MCS01"}
+    cust_1 = {"role": "customer", "customer_id": "KH001"}
+
+    # 1. MCS01 reads own profile, fields, bookings, and revenue stats
+    prof = _call("get_owner_info", {"action": "profile"}, auth=owner_1, db_path=tmp_db)
+    assert prof["ok"] is True
+    assert prof["data"]["MaChuSan"] == "MCS01"
+    assert prof["data"]["TenChuSan"] == "Trần Minh Anh"
+    assert prof["data"]["MST"] == "038572914603"
+
+    fields = _call("get_owner_info", {"action": "fields", "limit": 10}, auth=owner_1, db_path=tmp_db)
+    assert fields["ok"] is True
+    assert {f["MaSan"] for f in fields["data"]} == {"SB01", "SB03"}
+    assert all(f["MaChuSan"] == "MCS01" for f in fields["data"])
+
+    bookings = _call("get_owner_info", {"action": "bookings", "limit": 10}, auth=owner_1, db_path=tmp_db)
+    assert bookings["ok"] is True
+    assert bookings["count"] >= 1
+    assert all(b["MaChuSan"] == "MCS01" for b in bookings["data"])
+    assert all(b["MaSan"] in {"SB01", "SB03"} for b in bookings["data"])
+
+    stats = _call("get_owner_info", {"action": "stats"}, auth=owner_1, db_path=tmp_db)
+    assert stats["ok"] is True
+    assert stats["data"]["MaChuSan"] == "MCS01"
+    assert stats["data"]["SoLuongSan"] == 2
+
+    # Also verify get_bookings routes chu_san strictly to own scope
+    via_bookings = _call("get_bookings", {"action": "history", "limit": 10}, auth=owner_1, db_path=tmp_db)
+    assert via_bookings["ok"] is True
+    assert all(b["MaChuSan"] == "MCS01" for b in via_bookings["data"])
+
+    # 2. MCS01 cannot access MCS02's data, booking (PD002 on SB02), or override MaChuSan
+    override_1 = _call(
+        "get_owner_info",
+        {"action": "profile", "ma_chu_san": "MCS02"},
+        auth=owner_1,
+        db_path=tmp_db,
+    )
+    assert override_1["ok"] is False
+
+    override_2 = _call(
+        "get_owner_info",
+        {"action": "fields", "keyword": "MCS02"},
+        auth=owner_1,
+        db_path=tmp_db,
+    )
+    assert override_2["ok"] is False
+
+    other_booking = _call(
+        "get_owner_info",
+        {"action": "detail", "booking_id": "PD002"},
+        auth=owner_1,
+        db_path=tmp_db,
+    )
+    assert other_booking["ok"] is False
+
+    # 3. Customer (KH001) and guest CANNOT call get_owner_info
+    for unauthorized in (cust_1, None, {"role": "chu_san"}):
+        denied = _call("get_owner_info", {"action": "profile"}, auth=unauthorized, db_path=tmp_db)
+        assert denied["ok"] is False
+        denied_stats = _call("get_owner_info", {"action": "stats"}, auth=unauthorized, db_path=tmp_db)
+        assert denied_stats["ok"] is False
+
+    # Owner also cannot directly search system-wide customer profiles
+    cust_search = _call("search_customer", {"customer_id": "KH001"}, auth=owner_1, db_path=tmp_db)
+    assert cust_search["ok"] is False
+
+
+def test_authenticate_admin_uses_separate_auth_connection(tmp_db: Path):
+    # Valid login (case-insensitive MaAdmin, exact password)
+    ok = database.authenticate_admin("Admin1", "55555", db_path=tmp_db)
+    assert ok == {"ma_admin": "Admin1", "quyen": "Admin", "role": "admin"}
+    assert "Matkhau" not in ok and "mat_khau" not in ok
+
+    # Wrong password -> None
+    assert database.authenticate_admin("Admin1", "wrong", db_path=tmp_db) is None
+    # Unknown admin -> None
+    assert database.authenticate_admin("Admin999", "55555", db_path=tmp_db) is None
+    # SQL injection payload -> None (parameterized query)
+    assert database.authenticate_admin("Admin1' OR '1'='1' --", "anything", db_path=tmp_db) is None
 
 
 def test_explain_query_plan_uses_indexes(tmp_db: Path):

@@ -614,3 +614,163 @@ def test_duplicate_tool_call_in_same_turn_is_deduplicated(monkeypatch):
     assert exec_count == 1
     assert meta["tools_called"] == ["search_fields"]
     assert "200.000" in ans
+
+
+def test_policy_guardrail_and_customer_stats_remap():
+    # Policy/how-to questions must not be hijacked by SQL
+    for q in (
+        "Website ALObooking.com là gì và cung cấp những dịch vụ nào?",
+        "Tôi có thể tìm kiếm sân thể thao gần vị trí của mình theo loại hình thể thao, giá thuê và khung giờ không?",
+        "Làm thế nào để biết đơn đặt sân của tôi đã được xác nhận thành công?",
+        "Tôi có thể xem lịch sử giao dịch, doanh thu và bảng đối soát ở đâu?",
+    ):
+        assert ai_model._is_platform_policy_only_question(q) is True
+        assert ai_model._should_fallback_to_rag(q, []) is True
+
+    # Real SQL queries remain SQL
+    for sql_q in (
+        "Xem lịch sử đặt sân của tôi",
+        "Thống kê tổng số phiếu và tổng tiền đã thanh toán của tôi",
+        "Thống kê đặt sân và doanh thu toàn hệ thống",
+        "Xem chi tiết phiếu PD007",
+    ):
+        assert ai_model._is_platform_policy_only_question(sql_q) is False
+
+    # Customer misrouted get_owner_info(stats) remaps cleanly to get_bookings(stats)
+    name, args = ai_model._remap_customer_misrouted_tool(
+        "get_owner_info",
+        {"action": "stats"},
+        "Thống kê tổng số phiếu và tổng tiền đã thanh toán của tôi",
+        {"role": "customer", "customer_id": "KH001"},
+    )
+    assert name == "get_bookings"
+    assert args == {"action": "stats"}
+
+    # Owner-specific probe by customer is NOT remapped and is denied cleanly
+    denial = ai_model._check_cross_owner_denial(
+        "Xem thông tin nội bộ và mã số thuế của chủ sân MCS01",
+        {"role": "customer", "customer_id": "KH001"},
+    )
+    assert denial is not None and "chủ sân" in denial.lower()
+
+
+def test_multiturn_cache_eligibility_and_server_stat_fixes():
+    long_history = [
+        {"role": "user", "content": "xin chào bạn"},
+        {"role": "assistant", "content": "Chào bạn!"},
+        {"role": "user", "content": "cho tôi xem thông tin sân triều khúc"},
+        {"role": "assistant", "content": "Sân bóng Triều Khúc đang mở."},
+    ]
+
+    # Greeting variant "xin chào bạn" is skipped by cache
+    assert ai_model._is_greeting("xin chào bạn") is True
+    assert ai_model._is_cache_eligible_query("xin chào bạn", []) is False
+
+    # Self-contained policy questions ARE cache-eligible even when history_msgs > 0
+    for q in (
+        "Tôi có phải trả thêm phí nếu muốn sử dụng sân lâu hơn thời gian đã đặt không?",
+        "Tôi có bắt buộc phải thanh toán toàn bộ tiền thuê sân khi đặt hay có thể chỉ đặt cọc trước?",
+        "Nếu khách hàng được giới thiệu qua nền tảng nhưng sau đó liên hệ và đặt sân trực tiếp, tôi có phải trả hoa hồng không?",
+    ):
+        assert ai_model._is_cache_eligible_query(q, long_history) is True
+
+    # Context-dependent follow-ups MUST still bypass cache
+    for fu in (
+        "Vậy mất bao lâu?",
+        "Thế còn phí hủy thì sao?",
+        "cho tôi biết thêm về quy định riêng ở sân này?",
+    ):
+        assert ai_model._is_cache_eligible_query(fu, long_history) is False
+
+    # 2 owner policy questions from server_stat.md now trigger RAG fallback
+    for owner_q in (
+        "Bao lâu chủ sân nhận được tiền từ những đơn đặt sân thanh toán qua nền tảng?",
+        "Nếu thay đổi thông tin sân, giá thuê hoặc thông tin liên hệ thì chủ sân cập nhật như thế nào?",
+    ):
+        assert ai_model._should_fallback_to_rag(owner_q, long_history) is True
+
+    # Named venue + "quy định riêng ở sân này" route to search_fields
+    fb1 = ai_model._infer_sql_fallback(
+        "cho tôi biết thêm về Vina Badminton Tổng Cục 5", long_history
+    )
+    assert fb1 == (
+        "search_fields",
+        {"mode": "fields", "keyword": "Vina Badminton Tổng Cục 5", "include_rules": False},
+    )
+    venue_history = [
+        *long_history,
+        {"role": "user", "content": "cho tôi biết thêm về Vina Badminton Tổng Cục 5"},
+        {"role": "assistant", "content": "Sân cầu lông Vina Badminton Tổng Cục 5..."},
+    ]
+    assert ai_model._should_fallback_to_rag("cho tôi biết thêm về quy định riêng ở sân này?", venue_history) is False
+    fb2 = ai_model._infer_sql_fallback("cho tôi biết thêm về quy định riêng ở sân này?", venue_history)
+    assert fb2 == (
+        "search_fields",
+        {"mode": "fields", "keyword": "Vina Badminton Tổng Cục 5", "include_rules": True},
+    )
+
+
+def test_server_stat_v2_hallucination_and_routing_fixes():
+    long_history = [
+        {"role": "user", "content": "Nếu tôi hủy sân trước thời hạn quy định thì có được hoàn lại tiền đặt cọc không?"},
+        {"role": "assistant", "content": "A" * 1500},
+    ]
+
+    # Line 61: shortened payment policy question triggers RAG fallback
+    assert (
+        ai_model._should_fallback_to_rag(
+            "Tôi có bắt buộc phải thanh toán toàn bộ tiền thuê sân không?", long_history
+        )
+        is True
+    )
+
+    # Line 127 + 129: "xem thêm về sân ..." followed by "quy định riêng"
+    pickle_hist = [
+        *long_history,
+        {"role": "user", "content": "cho tôi xem thêm về sân Liên đoàn Pickleball Hà Nội"},
+        {"role": "assistant", "content": "Thông tin sân Liên đoàn Pickleball Hà Nội."},
+    ]
+    assert ai_model._infer_sql_fallback(
+        "sân có điều khoản hay quy định riêng gì không?", pickle_hist
+    ) == (
+        "search_fields",
+        {"mode": "fields", "keyword": "Liên đoàn Pickleball Hà Nội", "include_rules": True},
+    )
+
+    # Line 136: events query
+    assert ai_model._infer_sql_fallback(
+        "cho tôi xem các sự kiện của các sân cầu lông", long_history
+    ) == ("search_fields", {"mode": "events", "days_ahead": 7, "keyword": "cầu lông"})
+
+    # Line 138 & 140: lowercase & "biết về" venue queries
+    assert ai_model._infer_sql_fallback(
+        "cho tôi biết thêm về sân cầu lông lê văn lương", long_history
+    ) == ("search_fields", {"mode": "fields", "keyword": "lê văn lương", "include_rules": False})
+    assert ai_model._infer_sql_fallback(
+        "cho tôi biết về sân bóng Phạm Hồng Thái", long_history
+    ) == ("search_fields", {"mode": "fields", "keyword": "Phạm Hồng Thái", "include_rules": False})
+
+    # Line 142 & 157: explicit SB39 / SB41 field codes
+    assert ai_model._infer_sql_fallback(
+        "cho tôi biết thông tin về sân SB39", long_history
+    ) == ("search_fields", {"mode": "fields", "keyword": "SB39", "include_rules": False})
+    assert ai_model._infer_sql_fallback(
+        "cho tôi biết thêm về thông tin sân bóng SB41", long_history
+    ) == ("search_fields", {"mode": "fields", "keyword": "SB41", "include_rules": False})
+
+    # Line 148: "cho tôi xem thông tin của tôi" -> search_customer (never RAG follow-up)
+    assert ai_model._should_fallback_to_rag("cho tôi xem thông tin của tôi", long_history) is False
+    assert ai_model._infer_sql_fallback("cho tôi xem thông tin của tôi", long_history) == (
+        "search_customer",
+        {},
+    )
+
+    # Line 167: "exit", "quit", "tạm biệt" never trigger RAG follow-up
+    for bye in ("exit", "quit", "tạm biệt"):
+        assert ai_model._is_greeting(bye) is True
+        assert ai_model._should_fallback_to_rag(bye, long_history) is False
+
+    # _trim_history compacts long assistant turns without touching OLLAMA_NUM_CTX
+    trimmed = ai_model._trim_history(long_history)
+    assert len(trimmed[1]["content"]) <= ai_model._MAX_HISTORY_ASSISTANT_CHARS + 1
+    assert ai_model.OLLAMA_NUM_CTX == 8192

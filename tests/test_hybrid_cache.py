@@ -1019,3 +1019,55 @@ def test_invalidate_uses_unlink_and_l1_uses_getex(isolated_redis_cache, monkeypa
     deleted = cache.invalidate_rag_cache()
     assert deleted == 2
     assert unlink_calls >= 1
+
+
+def test_self_contained_policy_hits_and_writes_cache_during_multiturn_chat(
+    isolated_redis_cache, monkeypatch
+):
+    """Self-contained policy questions in an ongoing chat (history_msgs > 0) MUST write & hit L1/L2 cache."""
+    make_cache, _, _, _, _ = isolated_redis_cache
+    embedder = _DeterministicEmbedder({"trả thêm phí": _unit_vec(384, {0: 1.0})})
+    cache = make_cache(embedder=embedder)
+
+    ollama_calls = 0
+
+    def fake_ollama(**kwargs):
+        nonlocal ollama_calls
+        ollama_calls += 1
+        if ollama_calls == 1:
+            return _make_response(
+                tool_calls=[
+                    _FakeToolCall("search_knowledge", {"query": "trả thêm phí sử dụng sân lâu hơn"})
+                ]
+            )
+        return _make_response(content="Khách hàng cần thanh toán thêm phí phát sinh nếu chơi quá giờ.")
+
+    monkeypatch.setattr(ai_model.ollama, "chat", fake_ollama)
+    monkeypatch.setattr(
+        ai_model,
+        "execute_tool",
+        lambda name, args, auth_context=None: (
+            f"Phí phát sinh khi chơi quá giờ.{SOURCES_DELIMITER}- KH.pdf (trang 8)"
+        ),
+    )
+
+    chat_history = [
+        {"role": "user", "content": "xin chào bạn"},
+        {"role": "assistant", "content": "Chào bạn! Tôi có thể giúp gì?"},
+    ]
+    q = "Tôi có phải trả thêm phí nếu muốn sử dụng sân lâu hơn thời gian đã đặt không?"
+
+    # Turn 2 (history_msgs=2): MISS -> calls RAG -> WRITES cache!
+    ans1, meta1 = ai_model.chatbot_with_meta(q, history=chat_history, cache=cache)
+    assert meta1["hit_type"] == "miss"
+    assert meta1["cache_written"] is True
+    assert ollama_calls == 2
+    assert "Nguồn:" in ans1
+
+    # Turn 3 (history_msgs=4): exact same self-contained question -> L1 HIT without calling Ollama!
+    ans2, meta2 = ai_model.chatbot_with_meta(q, history=chat_history, cache=cache)
+    assert meta2["hit_type"] == "exact"
+    assert meta2["similarity"] == pytest.approx(1.0)
+    assert meta2["tools_called"] == []
+    assert ollama_calls == 2
+    assert "Nguồn:" in ans2
