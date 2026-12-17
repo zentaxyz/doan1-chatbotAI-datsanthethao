@@ -152,6 +152,24 @@ uv run --env-file .env python ai_model.py
   ```
 
 ---
+### Bước 7: Chạy giao diện Web qua FastAPI (API Server)
+
+Sau khi hoàn tất các bước cài đặt (Ollama đang chạy, Redis và Docker đã bật, đã sync ChromaDB), bạn có thể khởi chạy server web để dùng giao diện trình duyệt .
+
+#### 7.1. Chạy lên trên web 
+- **(PowerShell / Terminal):**
+  ```powershell
+  uv run --env-file .env uvicorn backend.main:app --port 8000
+#### 7.2.Chạy chỉ để check/sửa fronted web 
+- **(Powershell / Terminal):**
+  ```powershell
+  \$env:SKIP_WARMUP="1"; uv run uvicorn backend.main:app --reload
+#### 7.3.Để check log và debug nhanh
+- **(Powershell / Terminal):**
+  ````powershell
+  uv run --env-file .env fastapi dev backend/main.py --port 8000
+- Để check redis stats truy cập : http://127.0.0.1:8000/api/cache/stats
+---
 
 ## 3. Xử lý các lỗi thường gặp (Troubleshooting)
 
