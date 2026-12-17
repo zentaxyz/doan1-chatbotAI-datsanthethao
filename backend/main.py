@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import os
 import secrets
 import sys
 import threading
@@ -152,7 +153,9 @@ def _resolve_auth_context(
         return {"role": "customer", "customer_id": raw_cid}
 
     if role == "chu_san":
-        raw_oid = str(raw.get("ma_chu_san") or raw.get("owner_id") or "").strip().upper()
+        raw_oid = (
+            str(raw.get("ma_chu_san") or raw.get("owner_id") or "").strip().upper()
+        )
         if not raw_oid or not _CUSTOMER_ID_RE.match(raw_oid):
             raise HTTPException(
                 status_code=400,
@@ -220,7 +223,10 @@ def _warmup_runtime() -> None:
     try:
         cache = get_hybrid_cache()
         if not cache.enabled:
-            print("[WARMUP] Redis Hybrid Cache: DISABLED (CACHE_ENABLED=false).", flush=True)
+            print(
+                "[WARMUP] Redis Hybrid Cache: DISABLED (CACHE_ENABLED=false).",
+                flush=True,
+            )
             return
         try:
             cache._client.ping()
@@ -250,13 +256,21 @@ def _shutdown_runtime() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await asyncio.to_thread(_warmup_runtime)
-    for _ in range(3):
-        print("\033[92m[FACEIT^] LIVE!\033[0m")
+    skip_warmup = os.getenv("SKIP_WARMUP", "0").strip() == "1"
+    if not skip_warmup:
+        await asyncio.to_thread(_warmup_runtime)
+        for _ in range(3):
+            print("\033[92m[FACEIT^] LIVE!\033[0m")
+    else:
+        print(
+            "[DEV] SKIP_WARMUP=1 — Bỏ qua warm-up AI/Redis (chế độ sửa frontend).",
+            flush=True,
+        )
     try:
         yield
     finally:
-        await asyncio.to_thread(_shutdown_runtime)
+        if not skip_warmup:
+            await asyncio.to_thread(_shutdown_runtime)
 
 
 app = FastAPI(title="Chatbot Đặt Sân Thể Thao", lifespan=lifespan)
