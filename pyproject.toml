@@ -10,7 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
     "bm25s>=0.3.17",
     "chromadb>=1.5.9",
-    "fastapi>=0.168.1",
+    "fastapi[standard]>=0.168.1",
     "fastembed>=0.9.1",
     "llama-index-core>=0.14.26",
     "llama-index-readers-file>=0.8.0",
