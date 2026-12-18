@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SportAI — Trợ Lý Đặt Sân Thể Thao</title>
   <link rel="stylesheet" href="/static/style.css" />
+  <link
+  rel="icon"
+  type="image/svg+xml"
+  href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚽</text></svg>"
+/>
 </head>
 <body>
 
@@ -36,7 +41,7 @@
 
     <div class="venue-list">
       <!-- Thẻ Sân Bóng Đá -->
-      <div class="venue-card" onclick="sendQuickQuestion('Cho tôi xem thông tin, giá thuê và khung giờ trống của sân bóng đá mini 5 người?')">
+      <div class="venue-card" onclick="sendQuickQuestion('Cho tôi xem thông tin, giá thuê và khung giờ trống của các sân bóng đá 5 và 7 người?')">
         <img
           src="https://images.unsplash.com/photo-1529900748604-07564a03e7a6?auto=format&fit=crop&w=400&q=80"
           alt="Sân bóng đá cỏ nhân tạo"
@@ -73,10 +78,48 @@
           <p>Mặt sân Acrylic • Có cho thuê vợt</p>
         </div>
       </div>
+      <!-- Thẻ Sân Bóng Rổ -->
+<div class="venue-card" onclick="sendQuickQuestion('Cho tôi xem giá và lịch trống sân bóng rổ hôm nay?')">
+  <img
+    src="https://images.unsplash.com/photo-1546519638-68e109498ffc?auto=format&fit=crop&w=400&q=80"
+    alt="Sân bóng rổ"
+  />
+  <div class="venue-overlay">
+    <span class="venue-tag tag-amber">Nổi bật</span>
+    <h3>Sân Bóng Rổ</h3>
+    <p>Sân gỗ &amp; ngoài trời • Đèn LED ban đêm</p>
+  </div>
+</div>
+
+<!-- Thẻ Sân Golf -->
+<div class="venue-card" onclick="sendQuickQuestion('Cho tôi xem bảng giá và lịch trống sân tập golf?')">
+  <img
+    src="https://images.unsplash.com/photo-1535131749006-b7f58c99034b?auto=format&fit=crop&w=400&q=80"
+    alt="Sân golf"
+  />
+  <div class="venue-overlay">
+    <span class="venue-tag tag-blue">Cao cấp</span>
+    <h3>Sân Golf</h3>
+    <p>Sân tập Driving Range • Có cho thuê gậy</p>
+  </div>
+</div>
+
+<!-- Thẻ Sân Tennis -->
+<div class="venue-card" onclick="sendQuickQuestion('Cho tôi xem giá và lịch trống sân tennis?')">
+  <img
+    src="https://images.unsplash.com/photo-1595435934249-5df7ed86e1c0?auto=format&fit=crop&w=400&q=80"
+    alt="Sân tennis"
+  />
+  <div class="venue-overlay">
+    <span class="venue-tag tag-blue">Tiêu chuẩn</span>
+    <h3>Sân Tennis</h3>
+    <p>Mặt sân Hard Court • Có mái che</p>
+  </div>
+</div>
     </div>
 
     <div class="sidebar-footer">
-      <div class="info-item">🕒 Mở cửa: 05:30 – 23:00</div>
+      <div class="info-item">🕒 Mở cửa: Cả ngày (24/7)</div>
       <div class="info-item">📍 Khu liên hợp Thể thao</div>
     </div>
   </aside>
@@ -98,7 +141,7 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <div class="role-switcher" aria-label="Chọn vai trò phiên chat">
+        <div class="role-switcher hidden" aria-label="Chọn vai trò phiên chat" aria-hidden="true">
           <label for="roleSelect" class="role-label">Vai trò:</label>
           <select id="roleSelect" class="role-select">
             <option value="guest" selected>Khách vãng lai</option>
@@ -127,10 +170,15 @@
             autocomplete="off"
           />
         </div>
-        <button id="adminAuthBtn" class="auth-btn" type="button" onclick="handleAdminAuthClick()">
-          Đăng nhập Admin
-        </button>
-        <button class="reset-btn" type="button" onclick="clearChat()">Làm mới</button>
+        <div class="auth-actions" id="authActions">
+  <button type="button" class="btn-register-top" onclick="openAuthScreen('register', 'customer')">Đăng ký</button>
+  <button type="button" class="btn-login-top" onclick="openAuthScreen('login', 'customer')">Đăng nhập</button>
+</div>
+<div class="user-badge hidden" id="userBadge">
+  <span id="userGreeting">Xin chào</span>
+  <button type="button" class="btn-logout-top" onclick="logoutAuthUser()">Đăng xuất</button>
+</div>
+
       </div>
     </header>
 
@@ -205,6 +253,101 @@
       </form>
     </div>
   </div>
+
+  <!-- MÀN HÌNH ĐĂNG NHẬP / ĐĂNG KÝ FULL-SCREEN -->
+<section class="auth-screen hidden" id="authScreen" aria-hidden="true">
+  <header class="auth-topbar">
+    <button type="button" class="auth-back-btn" onclick="closeAuthScreen()" aria-label="Quay lại">&lsaquo;</button>
+    <h2 class="auth-topbar-title" id="authScreenTitle">Đăng nhập</h2>
+    <span class="auth-topbar-spacer"></span>
+  </header>
+
+  <main class="auth-main">
+    <!-- Tab chọn luồng: Khách hàng / Quản lý -->
+    <div class="auth-portal-tabs" role="tablist">
+      <button type="button" class="auth-portal-tab active" data-portal="customer" onclick="switchAuthPortal('customer')">
+        Khách đặt sân
+      </button>
+      <button type="button" class="auth-portal-tab" data-portal="manager" onclick="switchAuthPortal('manager')">
+        Quản lý (Chủ sân / Admin)
+      </button>
+    </div>
+
+    <div class="auth-card">
+      <div class="auth-method-tabs" id="authMethodTabs">
+        <button type="button" class="auth-method-tab active" data-method="phone" onclick="switchAuthMethod('phone')">
+          Số điện thoại
+        </button>
+        <button type="button" class="auth-method-tab" data-method="email" onclick="switchAuthMethod('email')">
+          Email
+        </button>
+      </div>
+
+      <form id="authMainForm" class="auth-card-body" onsubmit="handleAuthSubmit(event)">
+        <div class="auth-field hidden" id="regNameGroup">
+          <label for="authFullname">Họ và tên (*)</label>
+          <input type="text" id="authFullname" placeholder="Nhập họ và tên" />
+        </div>
+
+        <div class="auth-field" id="phoneInputGroup">
+          <label for="authPhone">Số điện thoại của bạn?</label>
+          <div class="phone-input-wrap">
+            <span class="phone-prefix">🇻🇳 +84</span>
+            <input type="tel" id="authPhone" placeholder="Nhập số điện thoại" inputmode="numeric" />
+          </div>
+        </div>
+
+        <div class="auth-field hidden" id="emailInputGroup">
+          <label for="authEmail">Email của bạn?</label>
+          <input type="email" id="authEmail" placeholder="Nhập địa chỉ email" />
+        </div>
+
+        <div class="auth-field" id="passwordInputGroup">
+          <label for="authPassword">Mật khẩu (*)</label>
+          <div class="password-input-wrap">
+            <input type="password" id="authPassword" placeholder="Nhập mật khẩu (*)" />
+            <button type="button" class="toggle-pass-btn" onclick="toggleAuthPassword()" aria-label="Hiện hoặc ẩn mật khẩu">
+              👁
+            </button>
+          </div>
+        </div>
+
+        <div class="auth-field hidden" id="managerRoleGroup">
+          <label for="authManagerRole">Loại tài khoản quản lý</label>
+          <select id="authManagerRole">
+            <option value="chu_san">Chủ sân / Nhân viên</option>
+            <option value="admin">Quản trị viên (Admin)</option>
+          </select>
+        </div>
+
+        <p class="auth-feedback" id="authFeedback"></p>
+
+        <button type="submit" class="auth-primary-btn" id="authSubmitBtn">ĐĂNG NHẬP</button>
+
+        <div class="auth-forgot-row" id="forgotRow">
+          <span>Bạn quên mật khẩu?</span>
+          <button type="button" class="auth-link-btn" onclick="openForgotMode()">Quên mật khẩu</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="auth-switch-mode">
+      <span id="authSwitchText">Bạn chưa có tài khoản?</span>
+      <button type="button" class="auth-link-btn auth-link-light" id="authSwitchBtn" onclick="toggleAuthMode()">
+        Đăng ký
+      </button>
+    </div>
+
+    <button type="button" class="auth-google-btn" id="authGoogleBtn" onclick="handleGoogleDemo()">
+      <span class="google-g">G</span>
+      <span>Đăng nhập với Google</span>
+    </button>
+
+    <button type="button" class="auth-staff-banner" id="authPortalBanner" onclick="toggleAuthPortalBanner()">
+      Nếu bạn là <strong>CHỦ SÂN</strong> hoặc <strong>NHÂN VIÊN</strong>, bấm vào đây để chuyển sang tab <strong>Quản lý</strong> của <strong>SportAI</strong>
+    </button>
+  </main>
+</section>
 
   <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
