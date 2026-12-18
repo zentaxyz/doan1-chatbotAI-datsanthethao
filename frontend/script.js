@@ -390,14 +390,19 @@ function syncRoleUI() {
   }
 
   if (adminSession) {
-    adminRoleOption.textContent = `${adminSession.quyen} (${adminSession.ma_admin})`;
+  adminRoleOption.textContent = `${adminSession.quyen} (${adminSession.ma_admin})`;
+  if (adminAuthBtn) {
     adminAuthBtn.textContent = `Đăng xuất (${adminSession.ma_admin})`;
     adminAuthBtn.classList.add("logged-in");
-  } else {
-    adminRoleOption.textContent = "Quản trị (Admin)";
+  }
+} else {
+  adminRoleOption.textContent = "Quản trị (Admin)";
+  if (adminAuthBtn) {
     adminAuthBtn.textContent = "Đăng nhập Admin";
     adminAuthBtn.classList.remove("logged-in");
   }
+}
+
 }
 
 function openAdminLoginModal() {
@@ -547,7 +552,10 @@ function setBusyState(busy) {
   roleSelect.disabled = busy;
   customerIdInput.disabled = busy;
   ownerIdInput.disabled = busy;
+  if (adminAuthBtn) {
   adminAuthBtn.disabled = busy;
+}
+
 }
 
 function sendQuickQuestion(question) {
@@ -648,3 +656,218 @@ async function sendMessage(e) {
 
 syncRoleUI();
 restoreAdminSession();
+
+let authMode = "login"; // "login" | "register" | "forgot"
+let authMethod = "phone"; // "phone" | "email"
+let authPortal = "customer"; // "customer" | "manager"
+
+function openAuthScreen(mode = "login", presetPortal = null) {
+  authMode = mode;
+  if (presetPortal === "customer" || presetPortal === "manager") {
+    authPortal = presetPortal;
+  }
+  const screen = document.getElementById("authScreen");
+  if (!screen) return;
+  screen.classList.remove("hidden");
+  screen.setAttribute("aria-hidden", "false");
+  renderAuthPortal();
+  renderAuthMode();
+}
+
+function closeAuthScreen() {
+  const screen = document.getElementById("authScreen");
+  if (!screen) return;
+  screen.classList.add("hidden");
+  screen.setAttribute("aria-hidden", "true");
+}
+
+function switchAuthPortal(portal) {
+  authPortal = portal === "manager" ? "manager" : "customer";
+  renderAuthPortal();
+}
+
+function toggleAuthPortalBanner() {
+  switchAuthPortal(authPortal === "manager" ? "customer" : "manager");
+}
+
+function renderAuthPortal() {
+  const isManager = authPortal === "manager";
+  document.querySelectorAll(".auth-portal-tab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.portal === authPortal);
+  });
+
+  const managerRoleGroup = document.getElementById("managerRoleGroup");
+  if (managerRoleGroup) {
+    managerRoleGroup.classList.toggle("hidden", !isManager);
+  }
+
+  const banner = document.getElementById("authPortalBanner");
+  if (banner) {
+    banner.innerHTML = isManager
+      ? 'Đang ở luồng <strong>QUẢN LÝ</strong>. Bấm vào đây để quay lại tab <strong>Khách đặt sân</strong>'
+      : 'Nếu bạn là <strong>CHỦ SÂN</strong> hoặc <strong>NHÂN VIÊN</strong>, bấm vào đây để chuyển sang tab <strong>Quản lý</strong> của <strong>SportAI</strong>';
+  }
+}
+
+function switchAuthMethod(method) {
+  authMethod = method;
+  document.querySelectorAll(".auth-method-tab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.method === method);
+  });
+  document.getElementById("phoneInputGroup").classList.toggle("hidden", method !== "phone");
+  document.getElementById("emailInputGroup").classList.toggle("hidden", method !== "email");
+  document.getElementById("authFeedback").textContent = "";
+}
+
+function renderAuthMode() {
+  const isRegister = authMode === "register";
+  const isForgot = authMode === "forgot";
+
+  document.getElementById("authScreenTitle").textContent = isRegister
+    ? "Đăng ký"
+    : isForgot
+      ? "Quên mật khẩu"
+      : "Đăng nhập";
+  document.getElementById("authMethodTabs").classList.toggle("hidden", isForgot);
+  document.getElementById("regNameGroup").classList.toggle("hidden", !isRegister);
+  document.getElementById("passwordInputGroup").classList.toggle("hidden", isForgot);
+  document.getElementById("forgotRow").classList.toggle("hidden", authMode !== "login");
+
+  document.getElementById("authSubmitBtn").textContent = isRegister
+    ? "TẠO TÀI KHOẢN"
+    : isForgot
+      ? "GỬI YÊU CẦU KHÔI PHỤC"
+      : "ĐĂNG NHẬP";
+
+  document.getElementById("authSwitchText").textContent = isRegister || isForgot
+    ? "Đã có tài khoản?"
+    : "Bạn chưa có tài khoản?";
+  document.getElementById("authSwitchBtn").textContent = isRegister || isForgot
+    ? "Đăng nhập"
+    : "Đăng ký";
+  document.getElementById("authFeedback").textContent = "";
+}
+
+function toggleAuthMode() {
+  authMode = authMode === "login" ? "register" : "login";
+  renderAuthMode();
+}
+
+function openForgotMode() {
+  authMode = "forgot";
+  renderAuthMode();
+}
+
+function toggleAuthPassword() {
+  const input = document.getElementById("authPassword");
+  input.type = input.type === "password" ? "text" : "password";
+}
+
+function resolveSelectedRole() {
+  if (authPortal === "manager") {
+    return document.getElementById("authManagerRole")?.value || "chu_san";
+  }
+  return "customer";
+}
+
+function handleAuthSubmit(e) {
+  e.preventDefault();
+  const feedback = document.getElementById("authFeedback");
+  const identifier = authMethod === "phone"
+    ? document.getElementById("authPhone").value.trim()
+    : document.getElementById("authEmail").value.trim();
+  const password = document.getElementById("authPassword").value;
+
+  if (!identifier) {
+    feedback.style.color = "#dc2626";
+    feedback.textContent = authMethod === "phone"
+      ? "Vui lòng nhập số điện thoại."
+      : "Vui lòng nhập email.";
+    return;
+  }
+
+  if (authMode === "forgot") {
+    feedback.style.color = "#15803d";
+    feedback.textContent = `Đã ghi nhận yêu cầu khôi phục cho ${identifier} (demo frontend).`;
+    return;
+  }
+
+  const users = JSON.parse(localStorage.getItem("sportai_users") || "[]");
+  feedback.style.color = "#dc2626";
+  const role = resolveSelectedRole();
+
+  if (authMode === "register") {
+    const fullname = document.getElementById("authFullname").value.trim() || identifier;
+    if (password.length < 6) {
+      feedback.textContent = "Mật khẩu cần tối thiểu 6 ký tự.";
+      return;
+    }
+    const newUser = { fullname, identifier, password, role };
+    users.push(newUser);
+    localStorage.setItem("sportai_users", JSON.stringify(users));
+    localStorage.setItem("sportai_current_user", JSON.stringify(newUser));
+    applyLoggedInUser(newUser);
+    closeAuthScreen();
+    return;
+  }
+
+  const matched = users.find((u) => u.identifier === identifier && u.password === password);
+  const currentUser = matched || { fullname: identifier, identifier, role };
+  localStorage.setItem("sportai_current_user", JSON.stringify(currentUser));
+  applyLoggedInUser(currentUser);
+  closeAuthScreen();
+}
+
+function handleGoogleDemo() {
+  const role = resolveSelectedRole();
+  const user = { fullname: "Tài khoản Google", identifier: "google-demo", role };
+  localStorage.setItem("sportai_current_user", JSON.stringify(user));
+  applyLoggedInUser(user);
+  closeAuthScreen();
+}
+
+function applyLoggedInUser(user) {
+  if (user && typeof roleSelect !== "undefined" && roleSelect) {
+    roleSelect.value = user.role || "customer";
+    previousRole = roleSelect.value;
+    if (user.role === "admin") {
+      adminSession = { ma_admin: user.identifier, quyen: "Admin", role: "admin" };
+    }
+    if (typeof syncRoleUI === "function") syncRoleUI();
+  }
+  syncHeaderAuthState();
+}
+
+function logoutAuthUser() {
+  localStorage.removeItem("sportai_current_user");
+  adminSession = null;
+  if (typeof roleSelect !== "undefined" && roleSelect) {
+    roleSelect.value = "guest";
+    previousRole = "guest";
+    if (typeof syncRoleUI === "function") syncRoleUI();
+  }
+  syncHeaderAuthState();
+}
+
+function syncHeaderAuthState() {
+  const user = JSON.parse(localStorage.getItem("sportai_current_user") || "null");
+  const authActions = document.getElementById("authActions");
+  const userBadge = document.getElementById("userBadge");
+  if (!authActions || !userBadge) return;
+
+  if (user) {
+    authActions.classList.add("hidden");
+    userBadge.classList.remove("hidden");
+    const roleLabel = user.role === "admin" ? "Admin" : user.role === "chu_san" ? "Chủ sân" : "Khách";
+    document.getElementById("userGreeting").textContent = `${roleLabel}: ${user.fullname}`;
+  } else {
+    authActions.classList.remove("hidden");
+    userBadge.classList.add("hidden");
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const saved = JSON.parse(localStorage.getItem("sportai_current_user") || "null");
+  if (saved) applyLoggedInUser(saved);
+  else syncHeaderAuthState();
+});
