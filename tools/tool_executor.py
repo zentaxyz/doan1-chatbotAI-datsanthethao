@@ -14,6 +14,7 @@ from functions.sql_queries import (
     MAX_LIMIT,
     MAX_UPCOMING_DAYS,
     check_field_availability,
+    find_nearest_fields,
     get_booking_details,
     get_booking_statistics,
     get_customer_bookings,
@@ -44,7 +45,11 @@ VALID_BOOKING_ACTIONS = {"history", "detail", "stats", "availability"}
 VALID_FIELD_MODES = {"fields", "field_types", "passes", "events"}
 VALID_OWNER_ACTIONS = {"profile", "fields", "bookings", "detail", "stats"}
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TIME_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
 _OWNER_CODE_RE = re.compile(r"\b(MCS\d+)\b", re.IGNORECASE)
+_FORBIDDEN_NEAREST_ARGS = frozenset(
+    {"vido", "kinhdo", "lat", "lon", "lng", "latitude", "longitude", "customer_id", "makhach", "role"}
+)
 
 _TRUE_STRINGS = {"true", "1", "yes", "y", "có", "co", "on"}
 _FALSE_STRINGS = {"false", "0", "no", "n", "không", "khong", "off", ""}
@@ -605,11 +610,77 @@ def _handle_get_owner_info(
     return _json_ok(stats, 1)
 
 
+def _parse_time_hhmm(value: Any, *, field_name: str) -> str | None:
+    cleaned = _clean_str(value, field_name=field_name, max_len=10)
+    if cleaned is None:
+        return None
+    if not _TIME_RE.match(cleaned):
+        raise ValueError(f"Tham số '{field_name}' phải có định dạng HH:MM.")
+    parts = cleaned.split(":")
+    hours, minutes = int(parts[0]), int(parts[1])
+    if not (0 <= hours <= 24 and 0 <= minutes < 60) or (hours == 24 and minutes != 0):
+        raise ValueError(f"Tham số '{field_name}' không phải khung giờ hợp lệ.")
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def _handle_tim_san_gan_nhat(
+    args: dict[str, Any],
+    auth_context: dict[str, Any] | None = None,
+    db_path: str | Path | None = None,
+) -> str:
+    """Find nearest open fields using ONLY the authenticated customer's stored coordinates."""
+    auth = _extract_auth(auth_context)
+    if auth is None:
+        return _json_error("Vui lòng đăng nhập tài khoản khách hàng để tìm sân gần vị trí của bạn.")
+    role, current_cid = auth
+    if role != "customer" or not current_cid:
+        return _json_error(
+            "Tính năng tìm sân gần vị trí của tôi chỉ áp dụng cho tài khoản khách hàng đã đăng nhập."
+        )
+
+    for key in args:
+        if str(key).strip().lower() in _FORBIDDEN_NEAREST_ARGS:
+            return _json_error(
+                "Tọa độ và mã khách hàng luôn được lấy trực tiếp từ phiên đăng nhập, không thể tự truyền."
+            )
+
+    _reject_unknown_args(
+        args,
+        {"dich_vu", "loai_san", "ngay", "gio_bat_dau", "gio_ket_thuc", "limit"},
+    )
+    dich_vu = _clean_str(args.get("dich_vu"), field_name="dich_vu")
+    loai_san = _clean_str(args.get("loai_san"), field_name="loai_san")
+    ngay = _parse_date(args.get("ngay"), field_name="ngay")
+    gio_bat_dau = _parse_time_hhmm(args.get("gio_bat_dau"), field_name="gio_bat_dau")
+    gio_ket_thuc = _parse_time_hhmm(args.get("gio_ket_thuc"), field_name="gio_ket_thuc")
+    limit = _parse_int(
+        args.get("limit"),
+        field_name="limit",
+        default=DEFAULT_LIMIT,
+        min_value=1,
+        max_value=MAX_LIMIT,
+        clamp=True,
+    )
+
+    rows = find_nearest_fields(
+        customer_id=current_cid,
+        dich_vu=dich_vu,
+        loai_san=loai_san,
+        ngay=ngay,
+        gio_bat_dau=gio_bat_dau,
+        gio_ket_thuc=gio_ket_thuc,
+        limit=limit or DEFAULT_LIMIT,
+        db_path=db_path,
+    )
+    return _json_ok(rows, len(rows))
+
+
 SQL_TOOL_REGISTRY = {
     "search_fields": _handle_search_fields,
     "get_bookings": _handle_get_bookings,
     "search_customer": _handle_search_customer,
     "get_owner_info": _handle_get_owner_info,
+    "tim_san_gan_nhat": _handle_tim_san_gan_nhat,
 }
 
 # Bảng ánh xạ tên tool -> hàm xử lý

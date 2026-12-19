@@ -18,6 +18,7 @@ Security & Performance Principles
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -1015,3 +1016,203 @@ def get_owner_revenue_statistics(
     result["TenChuSan"] = str(owner_row["TenChuSan"])
     result["SoLuongSan"] = int(field_cnt["SoLuongSan"]) if field_cnt is not None else 0
     return result
+
+
+# --------------------------------------------------------------------------- #
+# Nearest Fields Search (Haversine Distance + Service + Availability Filter)
+# --------------------------------------------------------------------------- #
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute great-circle distance (km, rounded to 2 decimals) between two WGS84 points."""
+    r_km = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return round(r_km * c, 2)
+
+
+def _parse_close_hhmm(value: str | None, open_minutes: int | None = None) -> int | None:
+    """Parse closing time ``HH:MM``, treating midnight ``00:00`` as ``24:00`` (1440 min)."""
+    parsed = _parse_hhmm(value)
+    if parsed is None:
+        return None
+    if parsed == 0:
+        return 24 * 60
+    if open_minutes is not None and parsed <= open_minutes:
+        return None
+    return parsed
+
+
+def find_nearest_fields(
+    customer_id: str,
+    dich_vu: str | None = None,
+    loai_san: str | None = None,
+    ngay: str | None = None,
+    gio_bat_dau: str | None = None,
+    gio_ket_thuc: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Find nearest open fields to the authenticated customer's ``(ViDo, KinhDo)``.
+
+    Filters strictly by:
+    - ``MaTrangThai = 'TT05'`` (open)
+    - Optional ``dich_vu`` via ``San_DichVu`` + ``DichVu``
+    - Optional ``loai_san`` via ``v_ai_san.TenLoaiSan``
+    - Compatible operating hours (``GioBatDau`` .. ``GioKetThuc``, treating ``00:00`` as ``24:00``)
+    - No overlapping active booking in ``v_ai_lich_ban`` on ``ngay`` for ``[gio_bat_dau, gio_ket_thuc]``.
+    """
+    cid = _clean_text(customer_id)
+    if not cid:
+        raise ValueError("Yêu cầu mã khách hàng đã đăng nhập để tìm sân gần nhất.")
+
+    safe_limit = _clamp_limit(limit, default=DEFAULT_LIMIT, maximum=MAX_LIMIT)
+    now_vn = datetime.now(_VN_TZ)
+    target_date = _clean_text(ngay) or now_vn.date().isoformat()
+
+    raw_start = _clean_text(gio_bat_dau)
+    raw_end = _clean_text(gio_ket_thuc)
+
+    if raw_start is None and raw_end is None:
+        start_m = now_vn.hour * 60 + now_vn.minute
+        end_m = min(24 * 60, start_m + 60)
+        if end_m <= start_m:
+            start_m = max(0, 23 * 60)
+            end_m = 24 * 60
+    elif raw_start is not None and raw_end is None:
+        parsed_start = _parse_hhmm(raw_start)
+        if parsed_start is None:
+            raise ValueError("Tham số 'gio_bat_dau' phải có định dạng HH:MM hợp lệ.")
+        start_m = parsed_start
+        end_m = min(24 * 60, start_m + 60)
+        if end_m <= start_m:
+            raise ValueError("Khung giờ kết thúc phải sau giờ bắt đầu.")
+    elif raw_start is None and raw_end is not None:
+        parsed_end = _parse_close_hhmm(raw_end)
+        if parsed_end is None:
+            raise ValueError("Tham số 'gio_ket_thuc' phải có định dạng HH:MM hợp lệ.")
+        end_m = parsed_end
+        start_m = max(0, end_m - 60)
+        if end_m <= start_m:
+            raise ValueError("Khung giờ kết thúc phải sau giờ bắt đầu.")
+    else:
+        parsed_start = _parse_hhmm(raw_start)
+        parsed_end = _parse_close_hhmm(raw_end, open_minutes=parsed_start)
+        if parsed_start is None or parsed_end is None or parsed_end <= parsed_start:
+            raise ValueError("Khung giờ bắt đầu/kết thúc (HH:MM) không hợp lệ.")
+        start_m = parsed_start
+        end_m = parsed_end
+
+    dv_clean = _clean_text(dich_vu)
+    ls_clean = _clean_text(loai_san)
+
+    conditions: list[str] = [
+        "s.MaTrangThai = 'TT05'",
+        "s.ViDo IS NOT NULL",
+        "s.KinhDo IS NOT NULL",
+    ]
+    params: list[Any] = []
+
+    if ls_clean:
+        conditions.append("vi_lower(COALESCE(s.TenLoaiSan, '')) LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(ls_clean))
+
+    if dv_clean:
+        conditions.append(
+            "EXISTS ("
+            "SELECT 1 FROM San_DichVu sd "
+            "JOIN DichVu dv ON dv.MaDV = sd.MaDV "
+            "WHERE sd.MaSan = s.MaSan "
+            "AND vi_lower(COALESCE(dv.TenDV, '')) LIKE ? ESCAPE '\\'"
+            ")"
+        )
+        params.append(_like_pattern(dv_clean))
+
+    fields_sql = (
+        "SELECT s.MaSan, s.TenSan, s.TenLoaiSan, s.Diachi, s.ViDo, s.KinhDo, "
+        "s.GioBatDau, s.GioKetThuc, s.GiaTheoGio, s.SoLienHe, s.TenTrangThai, "
+        "s.DanhSachDichVu "
+        f"FROM v_ai_san s WHERE {' AND '.join(conditions)}"
+    )
+
+    with ai_readonly_connection(db_path) as conn:
+        cust_row = conn.execute(
+            "SELECT MaKhach, TenKhach, Diachi, ViDo, KinhDo "
+            "FROM v_ai_khach_hang WHERE MaKhach = ? LIMIT 1",
+            (cid.upper(),),
+        ).fetchone()
+        if cust_row is None:
+            raise ValueError("Không tìm thấy hồ sơ khách hàng đang đăng nhập.")
+        if cust_row["ViDo"] is None or cust_row["KinhDo"] is None:
+            raise ValueError("Tài khoản khách hàng hiện chưa có tọa độ địa chỉ để tính khoảng cách.")
+
+        cust_lat = float(cust_row["ViDo"])
+        cust_lon = float(cust_row["KinhDo"])
+
+        candidate_rows = conn.execute(fields_sql, params).fetchall()
+        if not candidate_rows:
+            return []
+
+        candidate_ids = [str(r["MaSan"]) for r in candidate_rows]
+        placeholders = ", ".join("?" for _ in candidate_ids)
+        busy_sql = (
+            "SELECT MaSan, ThoiGianBatDau, ThoiGianKetThuc "
+            "FROM v_ai_lich_ban "
+            f"WHERE NgaySuDung = ? AND MaSan IN ({placeholders})"
+        )
+        busy_by_field: dict[str, list[tuple[int, int]]] = {fid: [] for fid in candidate_ids}
+        for b_row in conn.execute(busy_sql, [target_date, *candidate_ids]).fetchall():
+            b_start = _parse_hhmm(b_row["ThoiGianBatDau"])
+            b_end = _parse_close_hhmm(b_row["ThoiGianKetThuc"], open_minutes=b_start)
+            if b_start is not None and b_end is not None and b_end > b_start:
+                busy_by_field[str(b_row["MaSan"])].append((b_start, b_end))
+
+    window_label = f"{_fmt_hhmm(start_m)}-{_fmt_hhmm(end_m)}"
+    ranked: list[tuple[float, str, dict[str, Any]]] = []
+
+    for row in candidate_rows:
+        item = _compact_dict(dict(row))
+        open_m = _parse_hhmm(item.get("GioBatDau"))
+        close_m = _parse_close_hhmm(item.get("GioKetThuc"), open_minutes=open_m)
+        if open_m is not None and close_m is not None:
+            if start_m < open_m or end_m > close_m:
+                continue
+
+        # Exclude if any active booking overlaps [start_m, end_m)
+        has_overlap = any(
+            b_start < end_m and b_end > start_m
+            for b_start, b_end in busy_by_field.get(item["MaSan"], ())
+        )
+        if has_overlap:
+            continue
+
+        dist_km = haversine_km(cust_lat, cust_lon, float(item["ViDo"]), float(item["KinhDo"]))
+        dist_label = "Cùng khu vực (< 1 km)" if dist_km == 0.0 else f"{dist_km:.2f} km"
+        ranked.append(
+            (
+                dist_km,
+                item["MaSan"],
+                {
+                    "MaSan": item["MaSan"],
+                    "TenSan": item["TenSan"],
+                    "TenLoaiSan": item["TenLoaiSan"],
+                    "Diachi": item.get("Diachi") or item.get("DiaChi"),
+                    "GioBatDau": item["GioBatDau"],
+                    "GioKetThuc": item["GioKetThuc"],
+                    "GiaTheoGio": item["GiaTheoGio"],
+                    "SoLienHe": item["SoLienHe"],
+                    "DanhSachDichVu": item["DanhSachDichVu"],
+                    "KhoangCachKm": dist_km,
+                    "KhoangCach": dist_label,
+                    "NgayKiemTra": target_date,
+                    "KhungGioKiemTra": window_label,
+                },
+            )
+        )
+
+    ranked.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in ranked[:safe_limit]]

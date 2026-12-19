@@ -316,13 +316,37 @@ def _format_customers_table(data: Any) -> dict[str, Any] | None:
     return _build_table(title, columns, rows)
 
 
+def _format_nearest_fields_table(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not items:
+        return None
+    columns = ["Tên sân", "Địa chỉ", "Giờ mở cửa", "Giá/giờ", "Khoảng cách"]
+    rows = [
+        [
+            item.get("TenSan"),
+            item.get("Diachi"),
+            _fmt_time_range(item.get("GioBatDau"), item.get("GioKetThuc")),
+            _fmt_money(item.get("GiaTheoGio")),
+            item.get("KhoangCach"),
+        ]
+        for item in items
+        if isinstance(item, dict)
+    ]
+    return _build_table("Sân thể thao gần bạn nhất", columns, rows, drop_empty_cols=False)
+
+
 def format_sql_tool_tables(
     tool_name: str,
     tool_args: dict[str, Any] | None,
     raw_tool_output: str,
 ) -> list[dict[str, Any]]:
     """Parse a SQL tool JSON string and return formatted table dicts (with GitHub Markdown)."""
-    if tool_name not in {"search_fields", "get_bookings", "search_customer", "get_owner_info"}:
+    if tool_name not in {
+        "search_fields",
+        "get_bookings",
+        "search_customer",
+        "get_owner_info",
+        "tim_san_gan_nhat",
+    }:
         return []
     try:
         payload = json.loads(raw_tool_output)
@@ -372,6 +396,12 @@ def format_sql_tool_tables(
 
     if tool_name == "search_customer":
         tbl = _format_customers_table(data)
+        return [tbl] if tbl else []
+
+    if tool_name == "tim_san_gan_nhat":
+        if not isinstance(data, list):
+            return []
+        tbl = _format_nearest_fields_table(data)
         return [tbl] if tbl else []
 
     if tool_name == "get_owner_info":

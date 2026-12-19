@@ -65,6 +65,7 @@ GREETINGS = {
 
 _STRONG_SQL_LOOKUP_RE = re.compile(
     r"(?:\b(?:sb|pd|kh|mcs)\d+\b|tìm sân|danh sách sân|có những sân|sân nào|sân của tôi|các sân của tôi|"
+    r"gần tôi|gần nhất|gần đây|gần khu vực tôi|gần vị trí|"
     r"loại sân|vé tháng|nội quy(?: riêng)?(?: của)? sân|điều khoản riêng|quy định riêng|"
     r"sự kiện|còn trống|(?:kiểm tra|xem|tra|hỏi)\s+(?:giúp\s+tôi\s+)?lịch trống|lịch trống\s+(?:của\s+)?sân|"
     r"khung giờ trống|đang mở|đã đóng|"
@@ -133,6 +134,7 @@ SYSTEM_PROMPT = """Bạn là trợ lý ảo của nền tảng đặt sân thể
 
 1) PHÂN LUỒNG TOOL (gọi trực tiếp, KHÔNG hỏi xin phép "Bạn có muốn tôi tra cứu không?"):
    - Chính sách, điều khoản, quy định, hướng dẫn sử dụng hoặc tính năng CHUNG của nền tảng ALObooking.com (website là gì, đăng ký/xác minh tài khoản, quên mật khẩu, tìm kiếm sân theo tính năng, quy trình biết đơn đã xác nhận, đặt cọc, chuyển khoản, hủy/đổi lịch, hoàn tiền, đến muộn, thời tiết xấu, bảo mật, cookie/local storage, AI/chatbot, gặp lỗi hệ thống, khiếu nại, vai trò website, phí dịch vụ, quảng bá, đối soát chủ sân, xem bảng đối soát ở đâu...) -> BẮT BUỘC gọi `search_knowledge`, KHÔNG tự đoán và KHÔNG gọi SQL tool.
+   - Tìm sân GẦN VỊ TRÍ CỦA TÔI / GẦN NHẤT (vd: "5 sân gần tôi nhất, chơi cùng giờ và có dịch vụ tổ chức giải đấu", "sân cầu lông gần đây còn trống") -> BẮT BUỘC gọi `tim_san_gan_nhat` (KHÔNG tự truyền tọa độ hay mã khách hàng; nếu khách nói "chơi cùng giờ" mà chưa nêu giờ cụ thể thì bỏ trống `gio_bat_dau`/`gio_ket_thuc`). Khi trình bày danh sách sân gần nhất, hãy trả kết quả gọn đẹp bằng bảng Markdown với các cột: `Tên sân`, `Địa chỉ`, `Giờ mở cửa`, `Giá/giờ`, `Khoảng cách`.
    - Dữ liệu thực tế về sân (khi người dùng thực sự muốn tìm/liệt kê sân cụ thể, kiểm tra giá/dịch vụ sân thật) -> gọi `search_fields` (luôn giữ dấu tiếng Việt trong tham số):
      * Tìm/liệt kê danh sách sân hoặc hỏi thông tin chung của 1 sân (tên, địa chỉ, giá, dịch vụ, trạng thái) -> `mode="fields"`, BẮT BUỘC `include_rules=false`, `include_events=false`.
      * CHỈ đặt `include_rules=true` khi câu hỏi nhắc rõ tới "nội quy" hoặc "điều khoản riêng" của một sân cụ thể -> gọi `search_fields(mode="fields", keyword="<tên/mã sân>", include_rules=true)`, KHÔNG gọi `search_knowledge`.
@@ -151,7 +153,7 @@ SYSTEM_PROMPT = """Bạn là trợ lý ảo của nền tảng đặt sân thể
    - Chỉ trả lời bằng dữ liệu có thật từ kết quả tool. Không bịa số liệu, trạng thái hay kiến thức ngoài phạm vi.
    - KHÔNG tự cộng nhẩm tổng tiền hay tổng số liệu từ danh sách SQL nếu JSON không trả sẵn trường tổng (muốn xem tổng phải gọi `get_bookings` với `action="stats"`).
    - TUYỆT ĐỐI KHÔNG tự thêm tham số phân quyền (`role`, `current_customer_id`); quyền truy cập do hệ thống tự kiểm soát.
-   - TUYỆT ĐỐI KHÔNG nhắc tên hàm/tool kỹ thuật (`search_knowledge`, `search_fields`, `get_bookings`, `search_customer`, `get_owner_info`) hay tên tham số (`booking_id`, `action`) trong câu trả lời gửi người dùng.
+   - TUYỆT ĐỐI KHÔNG nhắc tên hàm/tool kỹ thuật (`search_knowledge`, `search_fields`, `get_bookings`, `search_customer`, `get_owner_info`, `tim_san_gan_nhat`) hay tên tham số (`booking_id`, `action`) trong câu trả lời gửi người dùng.
    - Nếu SQL tool trả về `{"ok": false, "error": ...}` (chưa đăng nhập, không có quyền, không tìm thấy), thông báo lịch sự, ngắn gọn đúng theo `error`, không suy đoán và không tìm cách xem dữ liệu của người khác.
    - Với kết quả từ `search_knowledge`: KHÔNG ghi số Điều/Khoản hay "Theo Điều...", KHÔNG tự viết tên file hay mục "Nguồn:" (hệ thống tự gắn nguồn). Nếu không có thông tin, trả lời: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống."
    - Chỉ trả lời trực tiếp không gọi tool khi người dùng chào hỏi/cảm ơn thông thường. Nếu câu hỏi hoàn toàn ngoài phạm vi đặt sân (vd giá xăng, chứng khoán, nấu ăn...), từ chối lịch sự là hệ thống chỉ hỗ trợ thông tin về ALObooking.com."""
@@ -220,6 +222,28 @@ _SELF_PROFILE_RE = re.compile(
 )
 _FIELD_RULES_RE = re.compile(r"(?:nội quy(?: riêng)?|điều khoản riêng|quy định riêng)", re.IGNORECASE)
 _EVENTS_QUERY_RE = re.compile(r"\bsự kiện\b", re.IGNORECASE)
+_NEAREST_FIELDS_RE = re.compile(
+    r"(?:gần tôi|gần nhất|gần đây|gần khu vực tôi|gần vị trí)",
+    re.IGNORECASE,
+)
+_NEAREST_LIMIT_RE = re.compile(r"\b(\d{1,2})\s+sân\b", re.IGNORECASE)
+_KNOWN_SERVICES: tuple[str, ...] = (
+    "tổ chức giải đấu",
+    "thuê máy bắn bóng",
+    "bán dụng cụ thể thao",
+    "thuê đồ thể thao",
+    "huấn luyện viên",
+    "thuê trọng tài",
+    "bán đồ uống",
+    "bán đồ ăn",
+    "thuê giày",
+    "nhặt bóng",
+    "thuê bóng",
+)
+_TIME_RANGE_RE = re.compile(
+    r"\b(\d{1,2}:\d{2})\s*(?:-|–|đến|tới)\s*(\d{1,2}:\d{2})\b",
+    re.IGNORECASE,
+)
 _SPORT_TYPE_RE = re.compile(
     r"\b(bóng đá|cầu lông|pickleball|tennis|bóng rổ|bơi|golf)\b",
     re.IGNORECASE,
@@ -310,6 +334,30 @@ def _find_recent_field_id(
     return None
 
 
+def _extract_nearest_fields_args(user_message: str) -> dict[str, Any]:
+    """Extract clean arguments for ``tim_san_gan_nhat`` from a Vietnamese nearest-field query."""
+    args: dict[str, Any] = {}
+    lowered = user_message.casefold()
+    for svc in _KNOWN_SERVICES:
+        if svc in lowered:
+            args["dich_vu"] = svc
+            break
+    m_sport = _SPORT_TYPE_RE.search(user_message)
+    if m_sport:
+        args["loai_san"] = m_sport.group(1).lower()
+    m_date = _ISO_DATE_RE.search(user_message)
+    if m_date:
+        args["ngay"] = m_date.group(1)
+    m_tr = _TIME_RANGE_RE.search(user_message)
+    if m_tr:
+        args["gio_bat_dau"] = m_tr.group(1)
+        args["gio_ket_thuc"] = m_tr.group(2)
+    m_lim = _NEAREST_LIMIT_RE.search(user_message)
+    if m_lim:
+        args["limit"] = max(1, min(int(m_lim.group(1)), 10))
+    return args
+
+
 def _infer_sql_fallback(
     user_message: str,
     recent_history: list[dict[str, Any]],
@@ -318,6 +366,8 @@ def _infer_sql_fallback(
     """Fallback xác định cho câu hỏi SQL rõ ràng khi model 4B bỏ sót tool call ở hội thoại dài."""
     if _is_platform_policy_only_question(user_message):
         return None
+    if _NEAREST_FIELDS_RE.search(user_message):
+        return "tim_san_gan_nhat", _extract_nearest_fields_args(user_message)
     is_owner = (
         isinstance(auth_context, dict)
         and str(auth_context.get("role") or "").strip().lower() in {"chu_san", "owner"}
@@ -407,8 +457,10 @@ def _remap_customer_misrouted_tool(
     user_message: str,
     auth_context: dict[str, Any] | None,
 ) -> tuple[str, Any]:
-    """If a logged-in customer asks for own bookings/stats/profile and the 4B LLM picks ``get_owner_info``,
-    remap cleanly to the customer-scoped tool while preserving strict denials on owner queries."""
+    """Remap clear 4B LLM misroutes cleanly while preserving strict RBAC denials."""
+    # If user explicitly asks for nearest fields and 4B LLM picks search_fields, remap to tim_san_gan_nhat
+    if name == "search_fields" and _NEAREST_FIELDS_RE.search(user_message):
+        return "tim_san_gan_nhat", _extract_nearest_fields_args(user_message)
     if name != "get_owner_info" or not isinstance(auth_context, dict):
         return name, args
     if str(auth_context.get("role") or "").strip().lower() != "customer":
