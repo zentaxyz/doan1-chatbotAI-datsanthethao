@@ -7,7 +7,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from functions.knowledge import format_context, format_sources, search_knowledge
+from functions.knowledge import (
+    RAG_MAX_TOP_K,
+    format_context,
+    format_sources,
+    search_knowledge,
+)
 from functions.sql_queries import (
     DEFAULT_LIMIT,
     DEFAULT_UPCOMING_DAYS,
@@ -31,11 +36,13 @@ from functions.sql_queries import (
     search_customer,
     search_fields,
 )
+from utils.telemetry import get_current_tracer
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_TOP_K = 4
-MAX_TOP_K = 10
+DEFAULT_TOP_K = RAG_MAX_TOP_K
+MAX_TOP_K = RAG_MAX_TOP_K
+RAG_EMPTY_MESSAGE = "Không tìm thấy thông tin liên quan trong tài liệu hệ thống."
 VALID_AUDIENCES = {"khach_hang", "chu_san", "chung"}
 SOURCES_DELIMITER = "\n\n__SOURCES__\n"
 
@@ -48,7 +55,18 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
 _OWNER_CODE_RE = re.compile(r"\b(MCS\d+)\b", re.IGNORECASE)
 _FORBIDDEN_NEAREST_ARGS = frozenset(
-    {"vido", "kinhdo", "lat", "lon", "lng", "latitude", "longitude", "customer_id", "makhach", "role"}
+    {
+        "vido",
+        "kinhdo",
+        "lat",
+        "lon",
+        "lng",
+        "latitude",
+        "longitude",
+        "customer_id",
+        "makhach",
+        "role",
+    }
 )
 
 _TRUE_STRINGS = {"true", "1", "yes", "y", "có", "co", "on"}
@@ -77,11 +95,17 @@ _SELF_PLACEHOLDER_RE = re.compile(
 
 
 def _json_ok(data: Any, count: int) -> str:
-    return json.dumps({"ok": True, "data": data, "count": count}, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        {"ok": True, "data": data, "count": count},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def _json_error(message: str) -> str:
-    return json.dumps({"ok": False, "error": message}, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        {"ok": False, "error": message}, ensure_ascii=False, separators=(",", ":")
+    )
 
 
 def _clean_str(value: Any, *, field_name: str, max_len: int = 120) -> str | None:
@@ -128,7 +152,9 @@ def _parse_int(
             num = min(max_value, num)
     else:
         if min_value is not None and num < min_value:
-            raise ValueError(f"Tham số '{field_name}' phải lớn hơn hoặc bằng {min_value}.")
+            raise ValueError(
+                f"Tham số '{field_name}' phải lớn hơn hoặc bằng {min_value}."
+            )
         if max_value is not None and num > max_value:
             raise ValueError(f"Tham số '{field_name}' không được vượt quá {max_value}.")
     return num
@@ -180,13 +206,21 @@ def _extract_auth(auth_context: dict[str, Any] | None) -> tuple[str, str | None]
         return None
     if role == "customer":
         raw_cid = auth_context.get("customer_id")
-        cid = str(raw_cid).strip().upper() if raw_cid is not None and str(raw_cid).strip() else None
+        cid = (
+            str(raw_cid).strip().upper()
+            if raw_cid is not None and str(raw_cid).strip()
+            else None
+        )
         if not cid:
             return None
         return role, cid
     if role == "chu_san":
         raw_oid = auth_context.get("ma_chu_san") or auth_context.get("owner_id")
-        oid = str(raw_oid).strip().upper() if raw_oid is not None and str(raw_oid).strip() else None
+        oid = (
+            str(raw_oid).strip().upper()
+            if raw_oid is not None and str(raw_oid).strip()
+            else None
+        )
         if not oid:
             return None
         return role, oid
@@ -224,7 +258,7 @@ def _handle_search_knowledge(
         expand=True,
     )
     if not results:
-        return "Không tìm thấy thông tin liên quan trong tài liệu hệ thống."
+        return RAG_EMPTY_MESSAGE
 
     context = format_context(
         results,
@@ -260,7 +294,9 @@ def _handle_search_fields(
     )
     mode = (_clean_str(args.get("mode"), field_name="mode") or "fields").lower()
     if mode not in VALID_FIELD_MODES:
-        return _json_error("Tham số 'mode' phải là một trong: fields, field_types, passes, events.")
+        return _json_error(
+            "Tham số 'mode' phải là một trong: fields, field_types, passes, events."
+        )
 
     keyword = _clean_str(args.get("keyword"), field_name="keyword")
     limit = _parse_int(
@@ -278,7 +314,9 @@ def _handle_search_fields(
 
     if mode == "passes":
         if not keyword:
-            return _json_error("Vui lòng cung cấp tên sân (keyword) để tra cứu vé tháng.")
+            return _json_error(
+                "Vui lòng cung cấp tên sân (keyword) để tra cứu vé tháng."
+            )
         passes = get_field_monthly_passes(
             field_name=keyword,
             limit=limit or DEFAULT_LIMIT,
@@ -306,8 +344,12 @@ def _handle_search_fields(
     field_type = _clean_str(args.get("field_type"), field_name="field_type")
     max_price = _parse_int(args.get("max_price"), field_name="max_price", min_value=0)
     status = _clean_str(args.get("status"), field_name="status")
-    include_rules = _parse_bool(args.get("include_rules"), field_name="include_rules", default=False)
-    include_events = _parse_bool(args.get("include_events"), field_name="include_events", default=False)
+    include_rules = _parse_bool(
+        args.get("include_rules"), field_name="include_rules", default=False
+    )
+    include_events = _parse_bool(
+        args.get("include_events"), field_name="include_events", default=False
+    )
 
     rows = search_fields(
         keyword=keyword,
@@ -329,21 +371,41 @@ def _handle_get_bookings(
 ) -> str:
     _reject_unknown_args(
         args,
-        {"action", "field_id", "date", "customer_id", "booking_id", "status", "date_from", "date_to", "limit"},
+        {
+            "action",
+            "field_id",
+            "date",
+            "customer_id",
+            "booking_id",
+            "status",
+            "date_from",
+            "date_to",
+            "limit",
+        },
     )
     action = (_clean_str(args.get("action"), field_name="action") or "").lower()
     if action not in VALID_BOOKING_ACTIONS:
-        return _json_error("Tham số 'action' phải là một trong: history, detail, stats, availability.")
+        return _json_error(
+            "Tham số 'action' phải là một trong: history, detail, stats, availability."
+        )
 
     # Public availability check (reads v_ai_lich_ban with zero customer PII)
     if action == "availability":
         field_id = _clean_str(args.get("field_id"), field_name="field_id", max_len=100)
-        usage_date = _parse_date(args.get("date") or args.get("date_from"), field_name="date")
+        usage_date = _parse_date(
+            args.get("date") or args.get("date_from"), field_name="date"
+        )
         if not field_id:
-            return _json_error("Thiếu tham số 'field_id' (mã hoặc tên sân) để kiểm tra lịch trống.")
+            return _json_error(
+                "Thiếu tham số 'field_id' (mã hoặc tên sân) để kiểm tra lịch trống."
+            )
         if not usage_date:
-            return _json_error("Thiếu tham số 'date' (YYYY-MM-DD) để kiểm tra lịch trống.")
-        avail = check_field_availability(field_id_or_name=field_id, usage_date=usage_date, db_path=db_path)
+            return _json_error(
+                "Thiếu tham số 'date' (YYYY-MM-DD) để kiểm tra lịch trống."
+            )
+        avail = check_field_availability(
+            field_id_or_name=field_id, usage_date=usage_date, db_path=db_path
+        )
         if avail is None:
             return _json_error("Không tìm thấy sân phù hợp để kiểm tra lịch trống.")
         return _json_ok(avail, len(avail["KhungGioDaDat"]))
@@ -373,8 +435,12 @@ def _handle_get_bookings(
     if role == "chu_san":
         assert current_cid is not None
         if req_cid:
-            return _json_error("Chủ sân chỉ có quyền xem dữ liệu đặt sân thuộc các sân của chính mình.")
-        field_filter = _clean_str(args.get("field_id"), field_name="field_id", max_len=100)
+            return _json_error(
+                "Chủ sân chỉ có quyền xem dữ liệu đặt sân thuộc các sân của chính mình."
+            )
+        field_filter = _clean_str(
+            args.get("field_id"), field_name="field_id", max_len=100
+        )
         if action == "history":
             rows = get_owner_bookings(
                 owner_id=current_cid,
@@ -395,7 +461,9 @@ def _handle_get_bookings(
                 db_path=db_path,
             )
             if detail is None:
-                return _json_error("Không tìm thấy phiếu đặt sân thuộc phạm vi quản lý của bạn.")
+                return _json_error(
+                    "Không tìm thấy phiếu đặt sân thuộc phạm vi quản lý của bạn."
+                )
             return _json_ok(detail, 1)
         stats = get_owner_revenue_statistics(
             owner_id=current_cid,
@@ -445,7 +513,9 @@ def _handle_get_bookings(
             db_path=db_path,
         )
         if detail is None:
-            return _json_error("Không tìm thấy phiếu đặt sân hoặc bạn không có quyền truy cập.")
+            return _json_error(
+                "Không tìm thấy phiếu đặt sân hoặc bạn không có quyền truy cập."
+            )
         return _json_ok(detail, 1)
 
     # action == "stats"
@@ -455,7 +525,9 @@ def _handle_get_bookings(
             return _json_error("Không tìm thấy thông tin thống kê cho khách hàng này.")
         return _json_ok(stats, 1)
     # admin system-wide statistics
-    sys_stats = get_system_booking_statistics(date_from=date_from, date_to=date_to, db_path=db_path)
+    sys_stats = get_system_booking_statistics(
+        date_from=date_from, date_to=date_to, db_path=db_path
+    )
     return _json_ok(sys_stats, 1)
 
 
@@ -483,7 +555,9 @@ def _handle_search_customer(
     )
 
     if role == "chu_san":
-        return _json_error("Chủ sân không có quyền tra cứu trực tiếp hồ sơ khách hàng toàn hệ thống.")
+        return _json_error(
+            "Chủ sân không có quyền tra cứu trực tiếp hồ sơ khách hàng toàn hệ thống."
+        )
 
     if role == "customer":
         assert current_cid is not None
@@ -502,7 +576,9 @@ def _handle_search_customer(
         return _json_ok(rows[0], 1)
 
     if not any((keyword, req_cid, phone)):
-        return _json_error("Cần cung cấp ít nhất một tiêu chí: customer_id, keyword hoặc phone.")
+        return _json_error(
+            "Cần cung cấp ít nhất một tiêu chí: customer_id, keyword hoặc phone."
+        )
     rows = search_customer(
         keyword=keyword,
         customer_id=req_cid,
@@ -532,7 +608,16 @@ def _handle_get_owner_info(
 
     _reject_unknown_args(
         args,
-        {"action", "keyword", "field_id", "booking_id", "status", "date_from", "date_to", "limit"},
+        {
+            "action",
+            "keyword",
+            "field_id",
+            "booking_id",
+            "status",
+            "date_from",
+            "date_to",
+            "limit",
+        },
     )
     action = (_clean_str(args.get("action"), field_name="action") or "").lower()
     if action not in VALID_OWNER_ACTIONS:
@@ -603,7 +688,9 @@ def _handle_get_owner_info(
             db_path=db_path,
         )
         if detail is None:
-            return _json_error("Không tìm thấy phiếu đặt sân thuộc phạm vi quản lý của bạn.")
+            return _json_error(
+                "Không tìm thấy phiếu đặt sân thuộc phạm vi quản lý của bạn."
+            )
         return _json_ok(detail, 1)
 
     stats = get_owner_revenue_statistics(
@@ -638,7 +725,9 @@ def _handle_tim_san_gan_nhat(
     """Find nearest open fields using ONLY the authenticated customer's stored coordinates."""
     auth = _extract_auth(auth_context)
     if auth is None:
-        return _json_error("Vui lòng đăng nhập tài khoản khách hàng để tìm sân gần vị trí của bạn.")
+        return _json_error(
+            "Vui lòng đăng nhập tài khoản khách hàng để tìm sân gần vị trí của bạn."
+        )
     role, current_cid = auth
     if role != "customer" or not current_cid:
         return _json_error(
@@ -697,6 +786,22 @@ TOOL_REGISTRY = {
 }
 
 
+def _record_sql_telemetry(raw_json: str) -> None:
+    tracer = get_current_tracer()
+    if tracer is None:
+        return
+    try:
+        payload = json.loads(raw_json)
+        if isinstance(payload, dict) and payload.get("ok") is True:
+            tracer.record_sql_execution(
+                ok=True, row_count=int(payload.get("count") or 0)
+            )
+        else:
+            tracer.record_sql_execution(ok=False)
+    except Exception:
+        tracer.record_sql_execution(ok=False)
+
+
 def execute_tool(
     name: str,
     arguments: dict[str, Any] | str | None,
@@ -739,16 +844,22 @@ def execute_tool(
         try:
             parsed_args = json.loads(parsed_args) if parsed_args.strip() else {}
         except json.JSONDecodeError:
+            _record_sql_telemetry("")
             return _json_error("Tham số truyền vào không phải JSON hợp lệ.")
 
     if not isinstance(parsed_args, dict):
+        _record_sql_telemetry("")
         return _json_error("Tham số truyền vào phải là JSON object.")
 
     try:
-        return sql_handler(parsed_args, auth_context=auth_context, db_path=db_path)
+        raw_out = sql_handler(parsed_args, auth_context=auth_context, db_path=db_path)
+        _record_sql_telemetry(raw_out)
+        return raw_out
     except ValueError as exc:
         logger.warning("Tham số không hợp lệ cho SQL tool %s: %s", name, exc)
+        _record_sql_telemetry("")
         return _json_error(str(exc))
     except Exception:
         logger.exception("Lỗi hệ thống khi thực thi SQL tool %s", name)
+        _record_sql_telemetry("")
         return _json_error("Không thể truy vấn dữ liệu lúc này. Vui lòng thử lại sau.")
