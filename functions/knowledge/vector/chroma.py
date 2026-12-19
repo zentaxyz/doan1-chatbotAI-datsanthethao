@@ -18,7 +18,7 @@ from llama_index.vector_stores.chroma import ChromaVectorStore
 
 from functions.chunker import strip_heading
 
-from ..config import MAX_SECTION_CHARS, PROJECT_ROOT
+from ..config import ADMIN_AUDIENCE, MAX_SECTION_CHARS, PROJECT_ROOT
 from ..models.embedding import get_embed_model
 
 if TYPE_CHECKING:
@@ -252,11 +252,24 @@ def _expand_section(
 
 
 def _merge_where(
-    where: dict[str, Any] | None, audience: str | None
+    where: dict[str, Any] | None,
+    audience: str | None,
+    *,
+    allow_private: bool = False,
 ) -> dict[str, Any] | None:
-    if not audience:
-        return where
-    return {"$and": [where, {"audience": audience}]} if where else {"audience": audience}
+    """Combine user ``where``, optional ``audience``, and fail-closed admin-only privacy guard."""
+    clauses: list[dict[str, Any]] = []
+    if where:
+        clauses.append(where)
+    if not allow_private:
+        clauses.append({"audience": {"$ne": ADMIN_AUDIENCE}})
+    if audience:
+        clauses.append({"audience": audience})
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"$and": clauses}
 
 
 def _distance_space(collection: Collection) -> str:

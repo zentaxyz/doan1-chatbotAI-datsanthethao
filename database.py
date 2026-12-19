@@ -369,14 +369,6 @@ def auth_connection(
         conn.close()
 
 
-def _normalize_admin_role(quyen: str | None) -> str:
-    """Ánh xạ cột Quyen trong bảng Admin sang vai trò RBAC nội bộ."""
-    cleaned = (quyen or "").strip().lower()
-    if cleaned in {"staff", "nhanvien", "nhân viên"}:
-        return "staff"
-    return "admin"
-
-
 def authenticate_admin(
     ma_admin: str,
     mat_khau: str,
@@ -404,7 +396,7 @@ def authenticate_admin(
     return {
         "ma_admin": str(row["MaAdmin"]),
         "quyen": quyen,
-        "role": _normalize_admin_role(quyen),
+        "role": "admin",
     }
 
 
