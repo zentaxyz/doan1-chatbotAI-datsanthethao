@@ -400,6 +400,185 @@ def authenticate_admin(
     }
 
 
+def _normalize_phone_input(raw: str | None) -> str:
+    return "".join(ch for ch in str(raw or "").strip() if ch.isdigit())
+
+
+def authenticate_customer(
+    identifier: str,
+    mat_khau: str,
+    db_path: str | Path | None = None,
+) -> dict[str, str] | None:
+    """Xác thực khách hàng từ bảng ``KhachHang`` theo SĐT, Email hoặc MaKhach (parameterized ``?``)."""
+    clean_id = (identifier or "").strip()
+    if not clean_id or not mat_khau:
+        return None
+    phone_digits = _normalize_phone_input(clean_id)
+
+    with auth_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT MaKhach, TenKhach, SoDienThoai, Email, MatKhau "
+            "FROM KhachHang "
+            "WHERE MaKhach = ? COLLATE NOCASE "
+            "   OR Email = ? COLLATE NOCASE "
+            "   OR SoDienThoai = ? "
+            "   OR (? != '' AND SoDienThoai = ?) "
+            "LIMIT 1",
+            (clean_id, clean_id, clean_id, phone_digits, phone_digits),
+        ).fetchone()
+
+    if row is None:
+        return None
+    stored_pw = str(row["MatKhau"] or "")
+    if not stored_pw or not hmac.compare_digest(stored_pw, mat_khau):
+        return None
+    return {
+        "customer_id": str(row["MaKhach"]),
+        "fullname": str(row["TenKhach"] or row["MaKhach"]).strip(),
+        "role": "customer",
+    }
+
+
+def authenticate_owner(
+    identifier: str,
+    mat_khau: str,
+    db_path: str | Path | None = None,
+) -> dict[str, str] | None:
+    """Xác thực chủ sân từ bảng ``ChuSan`` theo SĐT, Email hoặc MaChuSan (parameterized ``?``)."""
+    clean_id = (identifier or "").strip()
+    if not clean_id or not mat_khau:
+        return None
+    phone_digits = _normalize_phone_input(clean_id)
+
+    with auth_connection(db_path) as conn:
+        cols = {
+            str(r["name"]).lower()
+            for r in conn.execute("PRAGMA table_info(ChuSan)").fetchall()
+        }
+        has_password_col = "matkhau" in cols
+        pw_select = ", MatKhau" if has_password_col else ""
+        row = conn.execute(
+            f"SELECT MaChuSan, TenChuSan, SoDienThoai, Email, MST{pw_select} "
+            "FROM ChuSan "
+            "WHERE MaChuSan = ? COLLATE NOCASE "
+            "   OR Email = ? COLLATE NOCASE "
+            "   OR SoDienThoai = ? "
+            "   OR (? != '' AND SoDienThoai = ?) "
+            "LIMIT 1",
+            (clean_id, clean_id, clean_id, phone_digits, phone_digits),
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    if has_password_col:
+        stored_pw = str(row["MatKhau"] or "")
+        if not stored_pw or not hmac.compare_digest(stored_pw, mat_khau):
+            return None
+    else:
+        # Bảng ChuSan hiện chưa có cột MatKhau: đối chiếu theo MST hoặc MaChuSan
+        stored_mst = str(row["MST"] or "").strip()
+        ma_cs = str(row["MaChuSan"] or "").strip()
+        ok_mst = bool(stored_mst) and hmac.compare_digest(stored_mst, mat_khau.strip())
+        ok_code = bool(ma_cs) and hmac.compare_digest(ma_cs.lower(), mat_khau.strip().lower())
+        if not (ok_mst or ok_code):
+            return None
+
+    return {
+        "ma_chu_san": str(row["MaChuSan"]),
+        "fullname": str(row["TenChuSan"] or row["MaChuSan"]).strip(),
+        "role": "chu_san",
+    }
+
+
+def register_customer(
+    ten_khach: str,
+    mat_khau: str,
+    *,
+    so_dien_thoai: str | None = None,
+    email: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Đăng ký khách hàng mới trực tiếp vào bảng ``KhachHang`` (parameterized ``?``)."""
+    clean_name = (ten_khach or "").strip()
+    clean_phone = _normalize_phone_input(so_dien_thoai)
+    clean_email = (email or "").strip()
+
+    if not clean_name:
+        raise ValueError("Vui lòng nhập họ và tên.")
+    if not clean_phone and not clean_email:
+        raise ValueError("Vui lòng nhập số điện thoại hoặc email.")
+    if not mat_khau or len(mat_khau) < 6:
+        raise ValueError("Mật khẩu cần tối thiểu 6 ký tự.")
+
+    conn = connect_sqlite(db_path)
+    try:
+        if clean_phone:
+            dup_phone = conn.execute(
+                "SELECT 1 FROM KhachHang WHERE SoDienThoai = ? LIMIT 1",
+                (clean_phone,),
+            ).fetchone()
+            if dup_phone is not None:
+                raise ValueError("Số điện thoại này đã được đăng ký.")
+
+        if clean_email:
+            dup_email = conn.execute(
+                "SELECT 1 FROM KhachHang WHERE Email = ? COLLATE NOCASE LIMIT 1",
+                (clean_email,),
+            ).fetchone()
+            if dup_email is not None:
+                raise ValueError("Email này đã được đăng ký.")
+
+        max_num = 0
+        for row in conn.execute("SELECT MaKhach FROM KhachHang WHERE MaKhach LIKE 'KH%'").fetchall():
+            suffix = str(row["MaKhach"])[2:]
+            if suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+        new_id = f"KH{max_num + 1:03d}"
+
+        cols = {
+            str(r["name"]).lower()
+            for r in conn.execute("PRAGMA table_info(KhachHang)").fetchall()
+        }
+        if "vido" in cols and "kinhdo" in cols:
+            conn.execute(
+                "INSERT INTO KhachHang (MaKhach, TenKhach, SoDienThoai, Email, MatKhau, Diachi, ViDo, KinhDo) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_id,
+                    clean_name,
+                    clean_phone,
+                    clean_email,
+                    mat_khau,
+                    "Hà Nội",
+                    21.0285,
+                    105.8542,
+                ),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO KhachHang (MaKhach, TenKhach, SoDienThoai, Email, MatKhau, Diachi) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    new_id,
+                    clean_name,
+                    clean_phone,
+                    clean_email,
+                    mat_khau,
+                    "Hà Nội",
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "customer_id": new_id,
+        "fullname": clean_name,
+        "role": "customer",
+    }
+
+
 def get_ai_readonly_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     """Kết nối SQLite chỉ đọc dành riêng cho AI SQL Tools (chặn Admin, cột MatKhau, ghi/xóa)."""
     target = Path(db_path) if db_path is not None else DB_PATH

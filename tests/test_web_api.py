@@ -318,3 +318,87 @@ def test_owner_role_validation_and_cache_scope_isolation(monkeypatch):
     assert c._build_semantic_filter("chu_san", scope="chu_san:MCS01") != c._build_semantic_filter(
         "chu_san", scope=None
     )
+
+
+def test_unified_auth_register_and_static_bg_login(tmp_path, monkeypatch):
+    import shutil
+
+    _patch_lifespan_noop(monkeypatch)
+    web_main._AUTH_SESSIONS.clear()
+
+    # Use an isolated copy of quanlydatsan.db so registration test never mutates production DB
+    db_copy = tmp_path / "quanlydatsan_test.db"
+    shutil.copy2(database.DB_PATH, db_copy)
+    monkeypatch.setattr(database, "DB_PATH", db_copy)
+
+    with TestClient(web_main.app) as client:
+        # 1) Static background image resolves cleanly at /static/bg-login.png (not 404)
+        bg = client.get("/static/bg-login.png")
+        assert bg.status_code == 200
+        assert len(bg.content) > 1000
+
+        # 2) Unified Admin login sets HttpOnly session cookie
+        adm = client.post(
+            "/api/auth/user-login",
+            json={"identifier": "Admin1", "mat_khau": "55555", "role": "admin"},
+        )
+        assert adm.status_code == 200
+        assert adm.json()["role"] == "admin" and adm.json()["ma_admin"] == "Admin1"
+        assert client.get("/api/auth/me").json()["authenticated"] is True
+
+        # 3) Real Customer login (KH001) clears Admin cookie and returns real customer_id
+        cust_bad = client.post(
+            "/api/auth/user-login",
+            json={"identifier": "0912345678", "mat_khau": "wrongpw", "role": "customer"},
+        )
+        assert cust_bad.status_code == 401
+
+        cust_ok = client.post(
+            "/api/auth/user-login",
+            json={"identifier": "0912345678", "mat_khau": "123456", "role": "customer"},
+        )
+        assert cust_ok.status_code == 200
+        assert cust_ok.json()["customer_id"] == "KH001"
+        assert client.get("/api/auth/me").json()["authenticated"] is False
+
+        # 4) Real Owner (ChuSan) login by phone/code + MST
+        owner_ok = client.post(
+            "/api/auth/user-login",
+            json={"identifier": "MCS14", "mat_khau": "019573826401", "role": "chu_san"},
+        )
+        assert owner_ok.status_code == 200
+        assert owner_ok.json()["ma_chu_san"] == "MCS14"
+
+        # 5) Real Customer Registration writes into KhachHang & supports immediate login
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "fullname": "Trần Kiểm Thử",
+                "phone": "0999888777",
+                "email": None,
+                "mat_khau": "matkhau123",
+            },
+        )
+        assert reg.status_code == 200
+        new_cid = reg.json()["customer_id"]
+        assert new_cid.startswith("KH")
+
+        # Duplicate phone rejected with 409
+        dup = client.post(
+            "/api/auth/register",
+            json={
+                "fullname": "Trùng SĐT",
+                "phone": "0999888777",
+                "email": None,
+                "mat_khau": "matkhau123",
+            },
+        )
+        assert dup.status_code == 409
+
+        # Newly registered customer can log in immediately
+        login_new = client.post(
+            "/api/auth/user-login",
+            json={"identifier": "0999888777", "mat_khau": "matkhau123", "role": "customer"},
+        )
+        assert login_new.status_code == 200
+        assert login_new.json()["customer_id"] == new_cid

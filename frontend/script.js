@@ -466,11 +466,21 @@ async function submitAdminLogin(e) {
       quyen: data.quyen,
       role: data.role,
     };
+    localStorage.setItem(
+      "sportai_current_user",
+      JSON.stringify({
+        fullname: data.ma_admin,
+        role: "admin",
+        ma_admin: data.ma_admin,
+        quyen: data.quyen,
+      })
+    );
     roleSelect.value = "admin";
     previousRole = "admin";
     adminLoginModal.classList.add("hidden");
     adminPasswordInput.value = "";
     syncRoleUI();
+    syncHeaderAuthState();
     clearChat(`Đã đăng nhập ${adminSession.quyen} (${adminSession.ma_admin}) — lịch sử hội thoại đã được làm mới.`);
   } catch (err) {
     adminLoginError.textContent = "Không kết nối được tới máy chủ xác thực.";
@@ -542,8 +552,13 @@ adminLoginModal.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !adminLoginModal.classList.contains("hidden")) {
+  if (e.key !== "Escape") return;
+  if (!adminLoginModal.classList.contains("hidden")) {
     closeAdminLoginModal();
+  }
+  const authScreenEl = document.getElementById("authScreen");
+  if (authScreenEl && !authScreenEl.classList.contains("hidden")) {
+    closeAuthScreen();
   }
 });
 
@@ -619,16 +634,26 @@ async function sendMessage(e) {
       }),
     });
 
-    const data = await res.json();
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = {};
+    }
     loadingRow.remove();
 
     if (!res.ok) {
       if (res.status === 401 && roleSelect.value === "admin") {
         adminSession = null;
+        localStorage.removeItem("sportai_current_user");
         syncRoleUI();
-        openAdminLoginModal();
+        syncHeaderAuthState();
+        openAuthScreen("login", "manager");
       }
-      appendMessage(data.detail || "Đã xảy ra lỗi khi gọi AI.", "error");
+      appendMessage(
+        data.detail || `Đã xảy ra lỗi khi gọi AI (HTTP ${res.status}).`,
+        "error"
+      );
       history.pop();
     } else {
       const reply = data.reply || "";
@@ -655,11 +680,27 @@ async function sendMessage(e) {
 }
 
 syncRoleUI();
-restoreAdminSession();
 
 let authMode = "login"; // "login" | "register" | "forgot"
 let authMethod = "phone"; // "phone" | "email"
 let authPortal = "customer"; // "customer" | "manager"
+
+function readSavedUser() {
+  try {
+    const raw = localStorage.getItem("sportai_current_user");
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    localStorage.removeItem("sportai_current_user");
+    return null;
+  }
+}
+
+function syncAuthInputTypes() {
+  const emailInput = document.getElementById("authEmail");
+  if (!emailInput) return;
+  const isAdminLogin = authPortal === "manager" && resolveSelectedRole() === "admin" && authMode === "login";
+  emailInput.type = isAdminLogin ? "text" : "email";
+}
 
 function openAuthScreen(mode = "login", presetPortal = null) {
   authMode = mode;
@@ -707,6 +748,7 @@ function renderAuthPortal() {
       ? 'Đang ở luồng <strong>QUẢN LÝ</strong>. Bấm vào đây để quay lại tab <strong>Khách đặt sân</strong>'
       : 'Nếu bạn là <strong>CHỦ SÂN</strong> hoặc <strong>NHÂN VIÊN</strong>, bấm vào đây để chuyển sang tab <strong>Quản lý</strong> của <strong>SportAI</strong>';
   }
+  syncAuthInputTypes();
 }
 
 function switchAuthMethod(method) {
@@ -717,6 +759,7 @@ function switchAuthMethod(method) {
   document.getElementById("phoneInputGroup").classList.toggle("hidden", method !== "phone");
   document.getElementById("emailInputGroup").classList.toggle("hidden", method !== "email");
   document.getElementById("authFeedback").textContent = "";
+  syncAuthInputTypes();
 }
 
 function renderAuthMode() {
@@ -746,6 +789,7 @@ function renderAuthMode() {
     ? "Đăng nhập"
     : "Đăng ký";
   document.getElementById("authFeedback").textContent = "";
+  syncAuthInputTypes();
 }
 
 function toggleAuthMode() {
@@ -770,9 +814,10 @@ function resolveSelectedRole() {
   return "customer";
 }
 
-function handleAuthSubmit(e) {
+async function handleAuthSubmit(e) {
   e.preventDefault();
   const feedback = document.getElementById("authFeedback");
+  const submitBtn = document.getElementById("authSubmitBtn");
   const identifier = authMethod === "phone"
     ? document.getElementById("authPhone").value.trim()
     : document.getElementById("authEmail").value.trim();
@@ -781,64 +826,164 @@ function handleAuthSubmit(e) {
   if (!identifier) {
     feedback.style.color = "#dc2626";
     feedback.textContent = authMethod === "phone"
-      ? "Vui lòng nhập số điện thoại."
-      : "Vui lòng nhập email.";
+      ? "Vui lòng nhập số điện thoại hoặc mã tài khoản."
+      : "Vui lòng nhập email hoặc mã tài khoản.";
     return;
   }
 
   if (authMode === "forgot") {
     feedback.style.color = "#15803d";
-    feedback.textContent = `Đã ghi nhận yêu cầu khôi phục cho ${identifier} (demo frontend).`;
+    feedback.textContent = `Đã ghi nhận yêu cầu khôi phục cho ${identifier} (demo).`;
     return;
   }
 
-  const users = JSON.parse(localStorage.getItem("sportai_users") || "[]");
   feedback.style.color = "#dc2626";
+  feedback.textContent = "";
   const role = resolveSelectedRole();
 
   if (authMode === "register") {
-    const fullname = document.getElementById("authFullname").value.trim() || identifier;
+    if (authPortal === "manager") {
+      feedback.textContent = "Đăng ký tài khoản mới chỉ dành cho Khách đặt sân. Tài khoản Chủ sân/Admin do hệ thống cấp.";
+      return;
+    }
+    const fullname = document.getElementById("authFullname").value.trim();
+    if (!fullname) {
+      feedback.textContent = "Vui lòng nhập họ và tên.";
+      return;
+    }
     if (password.length < 6) {
       feedback.textContent = "Mật khẩu cần tối thiểu 6 ký tự.";
       return;
     }
-    const newUser = { fullname, identifier, password, role };
-    users.push(newUser);
-    localStorage.setItem("sportai_users", JSON.stringify(users));
-    localStorage.setItem("sportai_current_user", JSON.stringify(newUser));
-    applyLoggedInUser(newUser);
-    closeAuthScreen();
+
+    submitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fullname,
+          phone: authMethod === "phone" ? identifier : null,
+          email: authMethod === "email" ? identifier : null,
+          mat_khau: password,
+        }),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = {};
+      }
+      if (!res.ok) {
+        feedback.textContent = data.detail || "Đăng ký tài khoản thất bại.";
+        return;
+      }
+      const createdUser = {
+        fullname: data.fullname,
+        role: "customer",
+        customer_id: data.customer_id,
+      };
+      localStorage.setItem("sportai_current_user", JSON.stringify(createdUser));
+      document.getElementById("authPassword").value = "";
+      applyLoggedInUser(createdUser, { clearHistory: true });
+      closeAuthScreen();
+    } catch (_) {
+      feedback.textContent = "Không kết nối được tới máy chủ xác thực.";
+    } finally {
+      submitBtn.disabled = false;
+    }
     return;
   }
 
-  const matched = users.find((u) => u.identifier === identifier && u.password === password);
-  const currentUser = matched || { fullname: identifier, identifier, role };
-  localStorage.setItem("sportai_current_user", JSON.stringify(currentUser));
-  applyLoggedInUser(currentUser);
-  closeAuthScreen();
+  if (!password) {
+    feedback.textContent = "Vui lòng nhập mật khẩu.";
+    return;
+  }
+
+  submitBtn.disabled = true;
+  try {
+    const res = await fetch("/api/auth/user-login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        identifier,
+        mat_khau: password,
+        role,
+      }),
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = {};
+    }
+    if (!res.ok) {
+      feedback.textContent = data.detail || "Đăng nhập thất bại.";
+      return;
+    }
+
+    const loggedUser = {
+      fullname: data.fullname,
+      role: data.role,
+      customer_id: data.customer_id || null,
+      ma_chu_san: data.ma_chu_san || null,
+      ma_admin: data.ma_admin || null,
+      quyen: data.quyen || null,
+    };
+    localStorage.setItem("sportai_current_user", JSON.stringify(loggedUser));
+    document.getElementById("authPassword").value = "";
+    applyLoggedInUser(loggedUser, { clearHistory: true });
+    closeAuthScreen();
+  } catch (_) {
+    feedback.textContent = "Không kết nối được tới máy chủ xác thực.";
+  } finally {
+    submitBtn.disabled = false;
+  }
 }
 
 function handleGoogleDemo() {
-  const role = resolveSelectedRole();
-  const user = { fullname: "Tài khoản Google", identifier: "google-demo", role };
-  localStorage.setItem("sportai_current_user", JSON.stringify(user));
-  applyLoggedInUser(user);
-  closeAuthScreen();
+  const feedback = document.getElementById("authFeedback");
+  if (!feedback) return;
+  feedback.style.color = "#d97706";
+  feedback.textContent = "Tính năng đăng nhập bằng Google hiện là bản demo, vui lòng đăng nhập bằng số điện thoại hoặc email.";
 }
 
-function applyLoggedInUser(user) {
+function applyLoggedInUser(user, { clearHistory = false } = {}) {
   if (user && typeof roleSelect !== "undefined" && roleSelect) {
-    roleSelect.value = user.role || "customer";
-    previousRole = roleSelect.value;
-    if (user.role === "admin") {
-      adminSession = { ma_admin: user.identifier, quyen: "Admin", role: "admin" };
+    const targetRole = user.role || "customer";
+    roleSelect.value = targetRole;
+    previousRole = targetRole;
+
+    if (targetRole === "admin") {
+      adminSession = {
+        ma_admin: user.ma_admin || user.fullname || "Admin",
+        quyen: user.quyen || "Admin",
+        role: "admin",
+      };
+    } else {
+      adminSession = null;
+      if (targetRole === "customer" && user.customer_id) {
+        customerIdInput.value = user.customer_id;
+        lastCommittedCustomerId = user.customer_id;
+      } else if (targetRole === "chu_san" && user.ma_chu_san) {
+        ownerIdInput.value = user.ma_chu_san;
+        lastCommittedOwnerId = user.ma_chu_san;
+      }
     }
     if (typeof syncRoleUI === "function") syncRoleUI();
+    if (clearHistory) {
+      clearChat(`Đã đăng nhập ${getRoleDescription()} — lịch sử hội thoại đã được làm mới.`);
+    }
   }
   syncHeaderAuthState();
 }
 
-function logoutAuthUser() {
+async function logoutAuthUser() {
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch (_) {
+    // Ignore network error during local logout cleanup
+  }
   localStorage.removeItem("sportai_current_user");
   adminSession = null;
   if (typeof roleSelect !== "undefined" && roleSelect) {
@@ -847,10 +992,11 @@ function logoutAuthUser() {
     if (typeof syncRoleUI === "function") syncRoleUI();
   }
   syncHeaderAuthState();
+  clearChat("Đã đăng xuất — lịch sử hội thoại đã được làm mới.");
 }
 
 function syncHeaderAuthState() {
-  const user = JSON.parse(localStorage.getItem("sportai_current_user") || "null");
+  const user = readSavedUser();
   const authActions = document.getElementById("authActions");
   const userBadge = document.getElementById("userBadge");
   if (!authActions || !userBadge) return;
@@ -866,8 +1012,39 @@ function syncHeaderAuthState() {
   }
 }
 
+async function initAuthState() {
+  const managerRoleSelect = document.getElementById("authManagerRole");
+  if (managerRoleSelect) {
+    managerRoleSelect.addEventListener("change", syncAuthInputTypes);
+  }
+
+  await restoreAdminSession();
+  if (adminSession) {
+    const adminUser = {
+      fullname: adminSession.ma_admin,
+      role: "admin",
+      ma_admin: adminSession.ma_admin,
+      quyen: adminSession.quyen,
+    };
+    localStorage.setItem("sportai_current_user", JSON.stringify(adminUser));
+    applyLoggedInUser(adminUser, { clearHistory: false });
+    return;
+  }
+
+  const saved = readSavedUser();
+  if (saved && saved.role === "admin") {
+    // Server session expired or logged out; never keep stale client-only admin state
+    localStorage.removeItem("sportai_current_user");
+    syncHeaderAuthState();
+    return;
+  }
+  if (saved) {
+    applyLoggedInUser(saved, { clearHistory: false });
+  } else {
+    syncHeaderAuthState();
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
-  const saved = JSON.parse(localStorage.getItem("sportai_current_user") || "null");
-  if (saved) applyLoggedInUser(saved);
-  else syncHeaderAuthState();
+  initAuthState();
 });
