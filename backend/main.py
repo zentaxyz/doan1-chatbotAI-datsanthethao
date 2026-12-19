@@ -26,7 +26,12 @@ from pydantic import BaseModel, Field
 from ai_model import MAX_HISTORY_TURNS, chatbot_with_meta
 from backend.logs_dashboard import router as logs_router
 from cache import get_cache_stats, get_hybrid_cache
-from database import authenticate_admin
+from database import (
+    authenticate_admin,
+    authenticate_customer,
+    authenticate_owner,
+    register_customer,
+)
 from functions.knowledge import (
     get_embedder,
     get_reranker,
@@ -296,6 +301,29 @@ class AdminLoginRequest(BaseModel):
     mat_khau: str = Field(..., min_length=1, max_length=128)
 
 
+class UserLoginRequest(BaseModel):
+    identifier: str = Field(..., min_length=1, max_length=120)
+    mat_khau: str = Field(..., min_length=1, max_length=128)
+    role: Literal["customer", "chu_san", "admin"] = "customer"
+
+
+class CustomerRegisterRequest(BaseModel):
+    fullname: str = Field(..., min_length=1, max_length=120)
+    phone: str | None = Field(default=None, max_length=32)
+    email: str | None = Field(default=None, max_length=120)
+    mat_khau: str = Field(..., min_length=6, max_length=128)
+
+
+class UserAuthResponse(BaseModel):
+    authenticated: bool
+    role: str
+    fullname: str
+    customer_id: str | None = None
+    ma_chu_san: str | None = None
+    ma_admin: str | None = None
+    quyen: str | None = None
+
+
 class AuthStatusResponse(BaseModel):
     authenticated: bool
     ma_admin: str | None = None
@@ -394,6 +422,112 @@ async def admin_logout(request: Request, response: Response) -> AuthStatusRespon
     _delete_admin_session(request)
     response.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
     return AuthStatusResponse(authenticated=False)
+
+
+@app.post("/api/auth/user-login", response_model=UserAuthResponse)
+async def user_login(
+    req: UserLoginRequest,
+    request: Request,
+    response: Response,
+) -> UserAuthResponse:
+    """Xác thực thống nhất cho Khách hàng (KhachHang), Chủ sân (ChuSan) và Quản trị (Admin)."""
+    ident = req.identifier.strip()
+    try:
+        if req.role == "admin":
+            info = await asyncio.to_thread(authenticate_admin, ident, req.mat_khau)
+            if info is None:
+                raise HTTPException(status_code=401, detail="Sai mã Admin hoặc mật khẩu.")
+            token = _create_admin_session(info)
+            response.set_cookie(
+                key=_SESSION_COOKIE_NAME,
+                value=token,
+                httponly=True,
+                samesite="lax",
+                max_age=_SESSION_TTL_SECONDS,
+                path="/",
+            )
+            return UserAuthResponse(
+                authenticated=True,
+                role="admin",
+                fullname=info["ma_admin"],
+                ma_admin=info["ma_admin"],
+                quyen=info["quyen"],
+            )
+
+        # Đảm bảo xóa session admin cũ nếu chuyển sang vai trò không phải admin
+        _delete_admin_session(request)
+        response.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+
+        if req.role == "chu_san":
+            owner = await asyncio.to_thread(authenticate_owner, ident, req.mat_khau)
+            if owner is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Sai SĐT/Email/Mã chủ sân hoặc mật khẩu (MST/Mã chủ sân).",
+                )
+            return UserAuthResponse(
+                authenticated=True,
+                role="chu_san",
+                fullname=owner["fullname"],
+                ma_chu_san=owner["ma_chu_san"],
+            )
+
+        cust = await asyncio.to_thread(authenticate_customer, ident, req.mat_khau)
+        if cust is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Sai số điện thoại/email hoặc mật khẩu.",
+            )
+        return UserAuthResponse(
+            authenticated=True,
+            role="customer",
+            fullname=cust["fullname"],
+            customer_id=cust["customer_id"],
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Database error during user login (role=%s)", req.role)
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể xác thực lúc này. Vui lòng thử lại sau.",
+        )
+
+
+@app.post("/api/auth/register", response_model=UserAuthResponse)
+async def user_register(
+    req: CustomerRegisterRequest,
+    request: Request,
+    response: Response,
+) -> UserAuthResponse:
+    """Đăng ký tài khoản khách hàng mới vào bảng KhachHang."""
+    _delete_admin_session(request)
+    response.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+    try:
+        created = await asyncio.to_thread(
+            register_customer,
+            req.fullname,
+            req.mat_khau,
+            so_dien_thoai=req.phone,
+            email=req.email,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 409 if "đã được đăng ký" in msg else 400
+        raise HTTPException(status_code=status_code, detail=msg)
+    except Exception:
+        logger.exception("Database error during customer registration")
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể tạo tài khoản lúc này. Vui lòng thử lại sau.",
+        )
+
+    return UserAuthResponse(
+        authenticated=True,
+        role="customer",
+        fullname=created["fullname"],
+        customer_id=created["customer_id"],
+    )
 
 
 @app.get("/api/cache/stats")
