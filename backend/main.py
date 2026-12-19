@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import os
+import re
 import secrets
 import sys
 import threading
@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ai_model import MAX_HISTORY_TURNS, chatbot_with_meta
+from backend.logs_dashboard import router as logs_router
 from cache import get_cache_stats, get_hybrid_cache
 from database import authenticate_admin
 from functions.knowledge import (
@@ -32,6 +33,7 @@ from functions.knowledge import (
     get_retriever,
     sync_knowledge,
 )
+from utils.telemetry import RequestTracer, bind_tracer
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +288,7 @@ async def add_security_headers(request: Request, call_next) -> Response:
 
 
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+app.include_router(logs_router)
 
 
 class AdminLoginRequest(BaseModel):
@@ -434,18 +437,24 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
         else prior_messages
     )
     incoming_history_len = len(history)
+    tracer = RequestTracer(auth_context=effective_auth, user_query=user_message)
 
     try:
-        reply, meta = await asyncio.to_thread(
-            chatbot_with_meta,
-            user_message,
-            history=history,
-            auth_context=tool_auth,
-        )
+        with bind_tracer(tracer):
+            reply, meta = await asyncio.to_thread(
+                chatbot_with_meta,
+                user_message,
+                history=history,
+                auth_context=tool_auth,
+            )
     except ollama.ResponseError as exc:
+        tracer.set_outcome(status="error")
+        tracer.flush()
         logger.error("Ollama ResponseError: %s", exc.error)
         raise HTTPException(status_code=502, detail="Lỗi phản hồi từ dịch vụ AI Local.")
     except Exception as exc:
+        tracer.set_outcome(status="error")
+        tracer.flush()
         err_msg = str(exc)
         logger.exception("Unhandled error in /api/chat")
         if "Connection" in err_msg or "connect" in err_msg.lower():
@@ -464,6 +473,7 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
         history_len=incoming_history_len,
         meta=meta,
     )
+    tracer.flush()
 
     raw_tables = meta.get("sql_tables") or []
     tables = [SqlTable(**tbl) for tbl in raw_tables if isinstance(tbl, dict)]

@@ -531,9 +531,15 @@ def test_ollama_chat_keeps_tools_num_ctx_and_keep_alive_stable_across_all_steps(
     assert len(recorded_calls) == 2
     for call in recorded_calls:
         # Prefix-critical params must stay constant across all steps (no KV cache bust)
-        assert call["tools"] is ai_model.TOOLS
+        assert call["tools"] == recorded_calls[0]["tools"]
         assert call["options"]["num_ctx"] == ai_model.OLLAMA_NUM_CTX
+        assert call["options"]["num_predict"] == ai_model.OLLAMA_NUM_PREDICT
         assert call["keep_alive"] == ai_model.OLLAMA_KEEP_ALIVE
+        assert call["think"] is False
+    # Pure SQL turn must NOT include search_knowledge
+    tool_names = [t["function"]["name"] for t in recorded_calls[0]["tools"]]
+    assert "search_knowledge" not in tool_names
+    assert "search_fields" in tool_names
     assert meta["prompt_eval_counts"] == [1250, 85]
 
 
