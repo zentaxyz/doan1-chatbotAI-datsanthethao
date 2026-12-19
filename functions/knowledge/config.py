@@ -50,9 +50,21 @@ UPSERT_BATCH_SIZE = 500
 DELETE_BATCH_SIZE = 1000
 MANIFEST_PAGE_SIZE = 5000
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
 DEFAULT_MIN_SCORE = 0.80
 DEFAULT_RELATIVE_MARGIN = 0.045
-DEFAULT_RERANK_MIN_SCORE = 0.22
+RAG_MIN_RERANK_SCORE = _env_float("RAG_MIN_RERANK_SCORE", 0.4)
+RAG_MAX_TOP_K = 3
+DEFAULT_RERANK_MIN_SCORE = RAG_MIN_RERANK_SCORE
 AUDIENCE_FALLBACK_SCORE = 0.50
 RERANK_CANDIDATE_CAP = 12
 MAX_SECTION_CHARS = 3500
