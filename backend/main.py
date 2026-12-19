@@ -21,9 +21,16 @@ import redis
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
-from ai_model import MAX_HISTORY_TURNS, chatbot_with_meta
+from ai_model import (
+    MAX_HISTORY_TURNS,
+    _append_sources,
+    _get_cache_scope,
+    _is_cache_eligible_query,
+    bind_overflow_history,
+    chatbot_with_meta,
+)
 from backend.logs_dashboard import router as logs_router
 from cache import get_cache_stats, get_hybrid_cache
 from database import (
@@ -31,6 +38,7 @@ from database import (
     authenticate_customer,
     authenticate_owner,
     register_customer,
+    register_owner,
 )
 from functions.knowledge import (
     get_embedder,
@@ -38,7 +46,21 @@ from functions.knowledge import (
     get_retriever,
     sync_knowledge,
 )
-from utils.telemetry import RequestTracer, bind_tracer
+from utils.telemetry import RequestTracer, bind_tracer, get_aggregator
+
+_REAL_CHATBOT_WITH_META = chatbot_with_meta
+COLD_LLM_MAX_CONCURRENT = max(1, int(os.getenv("COLD_LLM_MAX_CONCURRENT", "4")))
+COLD_LLM_QUEUE_TIMEOUT_S = max(1.0, float(os.getenv("COLD_LLM_QUEUE_TIMEOUT_S", "15.0")))
+_COLD_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+
+
+def _get_cold_llm_semaphore() -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    sem = _COLD_SEMAPHORES.get(loop_id)
+    if sem is None:
+        sem = asyncio.Semaphore(COLD_LLM_MAX_CONCURRENT)
+        _COLD_SEMAPHORES[loop_id] = sem
+    return sem
 
 logger = logging.getLogger(__name__)
 
@@ -237,9 +259,19 @@ def _warmup_runtime() -> None:
             return
         try:
             cache._client.ping()
+            maxmem = os.getenv("REDIS_MAXMEMORY", "256mb").strip() or "256mb"
+            policy = os.getenv("REDIS_MAXMEMORY_POLICY", "allkeys-lru").strip() or "allkeys-lru"
+            try:
+                cache._client.config_set("maxmemory", maxmem)
+                cache._client.config_set("maxmemory-policy", policy)
+            except redis.RedisError as cfg_exc:
+                logger.debug("Redis CONFIG SET maxmemory skipped: %s", cfg_exc)
             semantic_ok = cache._ensure_semantic_index()
             mode = "L1+L2 Semantic" if semantic_ok else "L1 Exact only"
-            print(f"[WARMUP] Redis Hybrid Cache: ONLINE ({mode}).", flush=True)
+            print(
+                f"[WARMUP] Redis Hybrid Cache: ONLINE ({mode}, maxmemory={maxmem}, policy={policy}).",
+                flush=True,
+            )
         except (redis.RedisError, OSError) as exc:
             print(
                 f"[WARMUP] Redis Hybrid Cache: OFFLINE ({exc}) — circuit breaker active, chatbot vẫn chạy bình thường.",
@@ -251,7 +283,11 @@ def _warmup_runtime() -> None:
 
 
 def _shutdown_runtime() -> None:
-    """Release Redis connection pool cleanly on server shutdown."""
+    """Flush buffered telemetry reports and release Redis connection pool cleanly on shutdown."""
+    try:
+        get_aggregator().flush_reports()
+    except Exception:
+        pass
     try:
         cache = get_hybrid_cache()
         pool = getattr(cache._client, "connection_pool", None)
@@ -308,10 +344,76 @@ class UserLoginRequest(BaseModel):
 
 
 class CustomerRegisterRequest(BaseModel):
-    fullname: str = Field(..., min_length=1, max_length=120)
-    phone: str | None = Field(default=None, max_length=32)
-    email: str | None = Field(default=None, max_length=120)
-    mat_khau: str = Field(..., min_length=6, max_length=128)
+    fullname: str = Field(
+        ...,
+        min_length=1,
+        max_length=120,
+        validation_alias=AliasChoices("fullname", "TenKhach", "ten_khach"),
+    )
+    phone: str | None = Field(
+        default=None,
+        max_length=32,
+        validation_alias=AliasChoices("phone", "SoDienThoai", "so_dien_thoai"),
+    )
+    email: str | None = Field(
+        default=None,
+        max_length=120,
+        validation_alias=AliasChoices("email", "Email"),
+    )
+    mat_khau: str = Field(
+        ...,
+        min_length=6,
+        max_length=128,
+        validation_alias=AliasChoices("mat_khau", "MatKhau", "Matkhau"),
+    )
+    gioi_tinh: str | None = Field(
+        default=None,
+        max_length=20,
+        validation_alias=AliasChoices("gioi_tinh", "GioiTinh"),
+    )
+    ngay_sinh: str | None = Field(
+        default=None,
+        max_length=32,
+        validation_alias=AliasChoices("ngay_sinh", "NgaySinh"),
+    )
+    diachi: str | None = Field(
+        default=None,
+        max_length=255,
+        validation_alias=AliasChoices("diachi", "Diachi", "DiaChi"),
+    )
+
+
+class OwnerRegisterRequest(BaseModel):
+    ten_chu_san: str = Field(
+        ...,
+        min_length=1,
+        max_length=120,
+        validation_alias=AliasChoices("TenChuSan", "ten_chu_san", "fullname"),
+    )
+    so_dien_thoai: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        validation_alias=AliasChoices("SoDienThoai", "so_dien_thoai", "phone"),
+    )
+    email: str = Field(
+        ...,
+        min_length=1,
+        max_length=120,
+        validation_alias=AliasChoices("Email", "email"),
+    )
+    mst: str = Field(
+        ...,
+        min_length=1,
+        max_length=32,
+        validation_alias=AliasChoices("MST", "mst"),
+    )
+    mat_khau: str = Field(
+        ...,
+        min_length=6,
+        max_length=128,
+        validation_alias=AliasChoices("MatKhau", "Matkhau", "mat_khau"),
+    )
 
 
 class UserAuthResponse(BaseModel):
@@ -510,6 +612,9 @@ async def user_register(
             req.mat_khau,
             so_dien_thoai=req.phone,
             email=req.email,
+            gioi_tinh=req.gioi_tinh,
+            ngay_sinh=req.ngay_sinh,
+            diachi=req.diachi,
         )
     except ValueError as exc:
         msg = str(exc)
@@ -527,6 +632,43 @@ async def user_register(
         role="customer",
         fullname=created["fullname"],
         customer_id=created["customer_id"],
+    )
+
+
+@app.post("/api/auth/register-owner", response_model=UserAuthResponse)
+async def owner_register(
+    req: OwnerRegisterRequest,
+    request: Request,
+    response: Response,
+) -> UserAuthResponse:
+    """Đăng ký tài khoản chủ sân mới vào bảng ChuSan."""
+    _delete_admin_session(request)
+    response.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+    try:
+        created = await asyncio.to_thread(
+            register_owner,
+            req.ten_chu_san,
+            req.mat_khau,
+            so_dien_thoai=req.so_dien_thoai,
+            email=req.email,
+            mst=req.mst,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 409 if "đã được đăng ký" in msg else 400
+        raise HTTPException(status_code=status_code, detail=msg)
+    except Exception:
+        logger.exception("Database error during owner registration")
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể tạo tài khoản chủ sân lúc này. Vui lòng thử lại sau.",
+        )
+
+    return UserAuthResponse(
+        authenticated=True,
+        role="chu_san",
+        fullname=created["fullname"],
+        ma_chu_san=created["ma_chu_san"],
     )
 
 
@@ -565,6 +707,11 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
         for m in req.messages[:-1]
         if m.content.strip()
     ]
+    overflow_history = (
+        prior_messages[:-max_history_messages]
+        if len(prior_messages) > max_history_messages
+        else []
+    )
     history = (
         prior_messages[-max_history_messages:]
         if len(prior_messages) > max_history_messages
@@ -573,8 +720,55 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
     incoming_history_len = len(history)
     tracer = RequestTracer(auth_context=effective_auth, user_query=user_message)
 
+    # Fast-path Warm Cache check (bypasses Cold LLM Semaphore(4) for high RPS)
+    if chatbot_with_meta is _REAL_CHATBOT_WITH_META and _is_cache_eligible_query(
+        user_message, history
+    ):
+        active_cache = get_hybrid_cache()
+        if active_cache is not None and active_cache.enabled:
+            cache_scope = _get_cache_scope(tool_auth)
+            with bind_tracer(tracer):
+                lookup = await asyncio.to_thread(
+                    active_cache.get,
+                    user_message,
+                    scope=cache_scope,
+                )
+            if lookup.hit and lookup.answer:
+                cache_route = "cache_l1" if lookup.hit_type == "exact" else "cache_l2"
+                tracer.set_outcome(route=cache_route, status="ok")
+                reply = _append_sources(lookup.answer, lookup.sources)
+                meta = {
+                    "hit_type": lookup.hit_type,
+                    "latency_ms": round(lookup.latency_ms, 2),
+                    "similarity": lookup.similarity,
+                    "tools_called": [],
+                    "cache_written": False,
+                    "prompt_eval_counts": [],
+                    "sql_tables": [],
+                }
+                _log_chat_metrics(
+                    user_message=user_message,
+                    auth_context=effective_auth,
+                    history_len=incoming_history_len,
+                    meta=meta,
+                )
+                tracer.flush()
+                return ChatResponse(reply=reply, tables=[])
+
+    # Cold LLM Path: enforce asyncio.Semaphore(4) to prevent >40s queue pile-ups
+    cold_sem = _get_cold_llm_semaphore()
     try:
-        with bind_tracer(tracer):
+        await asyncio.wait_for(cold_sem.acquire(), timeout=COLD_LLM_QUEUE_TIMEOUT_S)
+    except TimeoutError:
+        tracer.set_outcome(route="direct", status="error")
+        tracer.flush()
+        raise HTTPException(
+            status_code=429,
+            detail="Hệ thống AI đang có nhiều yêu cầu xử lý cùng lúc, vui lòng thử lại sau vài giây.",
+        )
+
+    try:
+        with bind_tracer(tracer), bind_overflow_history(overflow_history):
             reply, meta = await asyncio.to_thread(
                 chatbot_with_meta,
                 user_message,
@@ -600,6 +794,8 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
             status_code=500,
             detail="Đã xảy ra lỗi nội bộ khi xử lý yêu cầu. Vui lòng thử lại sau.",
         )
+    finally:
+        cold_sem.release()
 
     _log_chat_metrics(
         user_message=user_message,

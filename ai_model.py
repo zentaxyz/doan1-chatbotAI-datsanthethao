@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import time
-from contextlib import ExitStack
+from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 import ollama
@@ -721,6 +726,77 @@ def _record_history_turn(
 
 
 _MAX_HISTORY_ASSISTANT_CHARS = 700
+_SUMMARY_CACHE_MAX_ITEMS = 128
+_SESSION_SUMMARY_CACHE: OrderedDict[str, str] = OrderedDict()
+_SUMMARY_CACHE_LOCK = threading.Lock()
+_OVERFLOW_HISTORY_VAR: contextvars.ContextVar[list[dict[str, Any]] | None] = (
+    contextvars.ContextVar("overflow_history", default=None)
+)
+
+
+@contextmanager
+def bind_overflow_history(
+    overflow_messages: list[dict[str, Any]] | None,
+) -> Iterator[None]:
+    """Attach older turns (> MAX_HISTORY_TURNS) for Session Summary without altering chat signature."""
+    token = _OVERFLOW_HISTORY_VAR.set(overflow_messages if overflow_messages else None)
+    try:
+        yield
+    finally:
+        _OVERFLOW_HISTORY_VAR.reset(token)
+
+
+def _summarize_overflow_history(overflow_messages: list[dict[str, Any]]) -> str | None:
+    """Compress turns beyond MAX_HISTORY_TURNS=6 into 3–4 compact Vietnamese bullets (LRU-cached)."""
+    cleaned_lines: list[str] = []
+    for item in overflow_messages:
+        role = "Khách" if item.get("role") == "user" else "Trợ lý"
+        content = " ".join(str(item.get("content") or "").split()).strip()
+        if content:
+            cleaned_lines.append(f"{role}: {content[:220]}")
+    if not cleaned_lines:
+        return None
+
+    transcript = "\n".join(cleaned_lines[-24:])
+    cache_key = hashlib.sha1(transcript.encode("utf-8")).hexdigest()
+    with _SUMMARY_CACHE_LOCK:
+        cached = _SESSION_SUMMARY_CACHE.get(cache_key)
+        if cached is not None:
+            _SESSION_SUMMARY_CACHE.move_to_end(cache_key)
+            return cached
+
+    summary_prompt = (
+        "Tóm tắt đoạn hội thoại cũ sau thành ĐÚNG 3 đến 4 gạch đầu dòng cực ngắn gọn bằng tiếng Việt. "
+        "Giữ lại chính xác tên người dùng, mã sân (vd SB01), số đội/kế hoạch, ngân sách và sở thích nếu có. "
+        "Không viết lời mở đầu hay giải thích.\n\n" + transcript
+    )
+    summary_text = ""
+    try:
+        res = ollama.chat(
+            model=MODEL,
+            messages=[{"role": "user", "content": summary_prompt}],
+            options={
+                "temperature": 0.0,
+                "num_ctx": OLLAMA_NUM_CTX,
+                "num_predict": 140,
+            },
+            keep_alive=OLLAMA_KEEP_ALIVE,
+            think=False,
+        )
+        summary_text = (res.message.content or "").strip()[:500]
+    except Exception:
+        # Extractive fallback so summary never crashes or blocks chat
+        user_only = [ln for ln in cleaned_lines if ln.startswith("Khách:")]
+        summary_text = "\n".join(f"- {ln[6:].strip()[:120]}" for ln in user_only[:4])
+
+    if not summary_text:
+        return None
+
+    with _SUMMARY_CACHE_LOCK:
+        _SESSION_SUMMARY_CACHE[cache_key] = summary_text
+        if len(_SESSION_SUMMARY_CACHE) > _SUMMARY_CACHE_MAX_ITEMS:
+            _SESSION_SUMMARY_CACHE.popitem(last=False)
+    return summary_text
 
 
 def _trim_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -818,6 +894,10 @@ def _run_chatbot_with_tracer(
     tracer: RequestTracer,
 ) -> tuple[str, dict[str, Any]]:
     started = time.perf_counter()
+    max_history_msgs = MAX_HISTORY_TURNS * 2
+    overflow_history = _OVERFLOW_HISTORY_VAR.get()
+    if overflow_history is None and history and len(history) > max_history_msgs:
+        overflow_history = history[:-max_history_msgs]
     recent_history = _trim_history(history) if history else []
     is_self_contained = not _is_followup_message(user_message, recent_history)
     is_cache_eligible = _is_cache_eligible_query(user_message, recent_history)
@@ -897,9 +977,22 @@ def _run_chatbot_with_tracer(
         OLLAMA_NUM_PREDICT_HYBRID if route_hint == "hybrid" else OLLAMA_NUM_PREDICT
     )
 
+    session_summary = (
+        _summarize_overflow_history(overflow_history) if overflow_history else None
+    )
+    effective_history: list[dict[str, Any]] = []
+    if session_summary:
+        effective_history.append(
+            {
+                "role": "system",
+                "content": f"Tóm tắt ngữ cảnh các lượt hội thoại trước (tham khảo để nhớ dữ kiện cũ):\n{session_summary}",
+            }
+        )
+    effective_history.extend(recent_history)
+
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": active_system_prompt},
-        *recent_history,
+        *effective_history,
         {"role": "user", "content": user_message},
     ]
     used_tool = False
@@ -913,7 +1006,7 @@ def _run_chatbot_with_tracer(
     for step in range(max_steps):
         tracer.record_token_breakdown(
             system_text=active_system_text,
-            history_messages=recent_history,
+            history_messages=effective_history,
             context_text="\n\n".join(context_chunks),
             user_query=user_message,
         )

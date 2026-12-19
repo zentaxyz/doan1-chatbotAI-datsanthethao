@@ -401,7 +401,12 @@ def authenticate_admin(
 
 
 def _normalize_phone_input(raw: str | None) -> str:
-    return "".join(ch for ch in str(raw or "").strip() if ch.isdigit())
+    digits = "".join(ch for ch in str(raw or "").strip() if ch.isdigit())
+    if digits.startswith("84") and len(digits) == 11:
+        return "0" + digits[2:]
+    if len(digits) == 9 and not digits.startswith("0"):
+        return "0" + digits
+    return digits
 
 
 def authenticate_customer(
@@ -413,6 +418,7 @@ def authenticate_customer(
     clean_id = (identifier or "").strip()
     if not clean_id or not mat_khau:
         return None
+    raw_digits = "".join(ch for ch in clean_id if ch.isdigit())
     phone_digits = _normalize_phone_input(clean_id)
 
     with auth_connection(db_path) as conn:
@@ -423,8 +429,9 @@ def authenticate_customer(
             "   OR Email = ? COLLATE NOCASE "
             "   OR SoDienThoai = ? "
             "   OR (? != '' AND SoDienThoai = ?) "
+            "   OR (? != '' AND SoDienThoai = ?) "
             "LIMIT 1",
-            (clean_id, clean_id, clean_id, phone_digits, phone_digits),
+            (clean_id, clean_id, clean_id, raw_digits, raw_digits, phone_digits, phone_digits),
         ).fetchone()
 
     if row is None:
@@ -448,15 +455,16 @@ def authenticate_owner(
     clean_id = (identifier or "").strip()
     if not clean_id or not mat_khau:
         return None
+    raw_digits = "".join(ch for ch in clean_id if ch.isdigit())
     phone_digits = _normalize_phone_input(clean_id)
 
     with auth_connection(db_path) as conn:
         cols = {
-            str(r["name"]).lower()
+            str(r["name"]).lower(): str(r["name"])
             for r in conn.execute("PRAGMA table_info(ChuSan)").fetchall()
         }
-        has_password_col = "matkhau" in cols
-        pw_select = ", MatKhau" if has_password_col else ""
+        pw_col = cols.get("matkhau")
+        pw_select = f", {pw_col} AS MatKhau" if pw_col else ""
         row = conn.execute(
             f"SELECT MaChuSan, TenChuSan, SoDienThoai, Email, MST{pw_select} "
             "FROM ChuSan "
@@ -464,19 +472,20 @@ def authenticate_owner(
             "   OR Email = ? COLLATE NOCASE "
             "   OR SoDienThoai = ? "
             "   OR (? != '' AND SoDienThoai = ?) "
+            "   OR (? != '' AND SoDienThoai = ?) "
             "LIMIT 1",
-            (clean_id, clean_id, clean_id, phone_digits, phone_digits),
+            (clean_id, clean_id, clean_id, raw_digits, raw_digits, phone_digits, phone_digits),
         ).fetchone()
 
     if row is None:
         return None
 
-    if has_password_col:
-        stored_pw = str(row["MatKhau"] or "")
-        if not stored_pw or not hmac.compare_digest(stored_pw, mat_khau):
+    stored_pw = str(row["MatKhau"] or "").strip() if pw_col else ""
+    if stored_pw:
+        if not hmac.compare_digest(stored_pw, mat_khau):
             return None
     else:
-        # Bảng ChuSan hiện chưa có cột MatKhau: đối chiếu theo MST hoặc MaChuSan
+        # Tài khoản chủ sân cũ chưa có Matkhau: đối chiếu theo MST hoặc MaChuSan
         stored_mst = str(row["MST"] or "").strip()
         ma_cs = str(row["MaChuSan"] or "").strip()
         ok_mst = bool(stored_mst) and hmac.compare_digest(stored_mst, mat_khau.strip())
@@ -497,12 +506,18 @@ def register_customer(
     *,
     so_dien_thoai: str | None = None,
     email: str | None = None,
+    gioi_tinh: str | None = None,
+    ngay_sinh: str | None = None,
+    diachi: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, str]:
     """Đăng ký khách hàng mới trực tiếp vào bảng ``KhachHang`` (parameterized ``?``)."""
     clean_name = (ten_khach or "").strip()
     clean_phone = _normalize_phone_input(so_dien_thoai)
     clean_email = (email or "").strip()
+    clean_gender = (gioi_tinh or "").strip() or None
+    clean_dob = (ngay_sinh or "").strip() or None
+    clean_address = (diachi or "").strip() or "Hà Nội"
 
     if not clean_name:
         raise ValueError("Vui lòng nhập họ và tên.")
@@ -540,34 +555,30 @@ def register_customer(
             str(r["name"]).lower()
             for r in conn.execute("PRAGMA table_info(KhachHang)").fetchall()
         }
+        insert_cols = ["MaKhach", "TenKhach", "SoDienThoai", "Email", "MatKhau", "Diachi"]
+        insert_vals: list[object] = [
+            new_id,
+            clean_name,
+            clean_phone,
+            clean_email,
+            mat_khau,
+            clean_address,
+        ]
+        if "gioitinh" in cols and clean_gender is not None:
+            insert_cols.append("GioiTinh")
+            insert_vals.append(clean_gender)
+        if "ngaysinh" in cols and clean_dob is not None:
+            insert_cols.append("NgaySinh")
+            insert_vals.append(clean_dob)
         if "vido" in cols and "kinhdo" in cols:
-            conn.execute(
-                "INSERT INTO KhachHang (MaKhach, TenKhach, SoDienThoai, Email, MatKhau, Diachi, ViDo, KinhDo) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    new_id,
-                    clean_name,
-                    clean_phone,
-                    clean_email,
-                    mat_khau,
-                    "Hà Nội",
-                    21.0285,
-                    105.8542,
-                ),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO KhachHang (MaKhach, TenKhach, SoDienThoai, Email, MatKhau, Diachi) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    new_id,
-                    clean_name,
-                    clean_phone,
-                    clean_email,
-                    mat_khau,
-                    "Hà Nội",
-                ),
-            )
+            insert_cols.extend(["ViDo", "KinhDo"])
+            insert_vals.extend([21.0285, 105.8542])
+
+        placeholders = ", ".join("?" for _ in insert_cols)
+        conn.execute(
+            f"INSERT INTO KhachHang ({', '.join(insert_cols)}) VALUES ({placeholders})",
+            tuple(insert_vals),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -576,6 +587,95 @@ def register_customer(
         "customer_id": new_id,
         "fullname": clean_name,
         "role": "customer",
+    }
+
+
+def register_owner(
+    ten_chu_san: str,
+    mat_khau: str,
+    *,
+    so_dien_thoai: str | None = None,
+    email: str | None = None,
+    mst: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Đăng ký chủ sân mới trực tiếp vào bảng ``ChuSan`` (parameterized ``?``)."""
+    clean_name = (ten_chu_san or "").strip()
+    clean_phone = _normalize_phone_input(so_dien_thoai)
+    clean_email = (email or "").strip()
+    clean_mst = "".join(ch for ch in str(mst or "").strip() if ch.isdigit())
+
+    if not clean_name:
+        raise ValueError("Vui lòng nhập tên chủ sân.")
+    if not clean_phone:
+        raise ValueError("Vui lòng nhập số điện thoại.")
+    if not clean_email:
+        raise ValueError("Vui lòng nhập email.")
+    if not clean_mst:
+        raise ValueError("Vui lòng nhập mã số thuế (MST).")
+    if not mat_khau or len(mat_khau) < 6:
+        raise ValueError("Mật khẩu cần tối thiểu 6 ký tự.")
+
+    conn = connect_sqlite(db_path)
+    try:
+        dup_phone = conn.execute(
+            "SELECT 1 FROM ChuSan WHERE SoDienThoai = ? LIMIT 1",
+            (clean_phone,),
+        ).fetchone()
+        if dup_phone is not None:
+            raise ValueError("Số điện thoại này đã được đăng ký.")
+
+        dup_email = conn.execute(
+            "SELECT 1 FROM ChuSan WHERE Email = ? COLLATE NOCASE LIMIT 1",
+            (clean_email,),
+        ).fetchone()
+        if dup_email is not None:
+            raise ValueError("Email này đã được đăng ký.")
+
+        dup_mst = conn.execute(
+            "SELECT 1 FROM ChuSan WHERE MST = ? LIMIT 1",
+            (clean_mst,),
+        ).fetchone()
+        if dup_mst is not None:
+            raise ValueError("Mã số thuế (MST) này đã được đăng ký.")
+
+        max_num = 0
+        for row in conn.execute("SELECT MaChuSan FROM ChuSan WHERE MaChuSan LIKE 'MCS%'").fetchall():
+            suffix = str(row["MaChuSan"])[3:]
+            if suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+        new_id = f"MCS{max_num + 1:02d}"
+
+        cols = {
+            str(r["name"]).lower(): str(r["name"])
+            for r in conn.execute("PRAGMA table_info(ChuSan)").fetchall()
+        }
+        pw_col = cols.get("matkhau")
+        if not pw_col:
+            conn.execute("ALTER TABLE ChuSan ADD COLUMN Matkhau TEXT")
+            pw_col = "Matkhau"
+
+        conn.execute(
+            f"INSERT INTO ChuSan (MaChuSan, TenChuSan, SoDienThoai, Email, MST, Quyen, {pw_col}) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id,
+                clean_name,
+                clean_phone,
+                clean_email,
+                clean_mst,
+                "CHUSAN",
+                mat_khau,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "ma_chu_san": new_id,
+        "fullname": clean_name,
+        "role": "chu_san",
     }
 
 
