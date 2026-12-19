@@ -395,10 +395,66 @@ def test_unified_auth_register_and_static_bg_login(tmp_path, monkeypatch):
         )
         assert dup.status_code == 409
 
-        # Newly registered customer can log in immediately
+        # Newly registered customer can log in immediately (including 9-digit +84 phone input)
         login_new = client.post(
             "/api/auth/user-login",
-            json={"identifier": "0999888777", "mat_khau": "matkhau123", "role": "customer"},
+            json={"identifier": "999888777", "mat_khau": "matkhau123", "role": "customer"},
         )
         assert login_new.status_code == 200
         assert login_new.json()["customer_id"] == new_cid
+
+        # 6) Frontend PascalCase payload for Customer Registration (/api/auth/register)
+        reg_fe = client.post(
+            "/api/auth/register",
+            json={
+                "TenKhach": "Nguyễn Frontend",
+                "SoDienThoai": "0988777666",
+                "Email": "frontend.test@example.com",
+                "MatKhau": "matkhau456",
+                "GioiTinh": "Nam",
+                "NgaySinh": "2000-01-15",
+                "Diachi": "Cầu Giấy, Hà Nội",
+            },
+        )
+        assert reg_fe.status_code == 200
+        fe_cid = reg_fe.json()["customer_id"]
+        assert fe_cid.startswith("KH")
+        assert reg_fe.json()["fullname"] == "Nguyễn Frontend"
+
+        # 7) Frontend PascalCase payload for Owner Registration (/api/auth/register-owner)
+        reg_owner = client.post(
+            "/api/auth/register-owner",
+            json={
+                "TenChuSan": "Lê Chủ Sân Mới",
+                "SoDienThoai": "0977666555",
+                "Email": "chusan.moi@example.com",
+                "MST": "019999888877",
+                "MatKhau": "ownerpass123",
+            },
+        )
+        assert reg_owner.status_code == 200
+        owner_data = reg_owner.json()
+        assert owner_data["role"] == "chu_san"
+        assert owner_data["ma_chu_san"].startswith("MCS")
+        assert owner_data["fullname"] == "Lê Chủ Sân Mới"
+
+        # Duplicate owner MST/phone rejected with 409
+        dup_owner = client.post(
+            "/api/auth/register-owner",
+            json={
+                "TenChuSan": "Trùng Chủ Sân",
+                "SoDienThoai": "0977666555",
+                "Email": "other@example.com",
+                "MST": "019999888899",
+                "MatKhau": "ownerpass123",
+            },
+        )
+        assert dup_owner.status_code == 409
+
+        # Newly registered owner can log in immediately with MatKhau
+        login_owner = client.post(
+            "/api/auth/user-login",
+            json={"identifier": "0977666555", "mat_khau": "ownerpass123", "role": "chu_san"},
+        )
+        assert login_owner.status_code == 200
+        assert login_owner.json()["ma_chu_san"] == owner_data["ma_chu_san"]

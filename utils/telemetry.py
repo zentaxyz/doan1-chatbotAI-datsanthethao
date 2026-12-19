@@ -12,6 +12,7 @@ Design Guarantees
 
 from __future__ import annotations
 
+import atexit
 import contextvars
 import json
 import logging
@@ -138,11 +139,31 @@ def _fmt_query(text: str | None, max_len: int = 35) -> str:
 
 
 class TelemetryAggregator:
-    """Thread-safe daily telemetry persistence & Markdown report generator."""
+    """Thread-safe daily telemetry persistence with O(1) buffered JSONL + periodic JSON/MD flush."""
 
-    def __init__(self, logs_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        logs_dir: str | Path | None = None,
+        *,
+        flush_interval_s: float | None = None,
+    ) -> None:
         self._explicit_logs_dir = Path(logs_dir) if logs_dir is not None else None
+        if flush_interval_s is not None:
+            self._flush_interval_s = max(0.0, float(flush_interval_s))
+        elif logs_dir is not None:
+            # Explicit logs_dir (e.g., unit tests) flushes immediately by default
+            self._flush_interval_s = 0.0
+        else:
+            raw_iv = os.getenv("TELEMETRY_FLUSH_INTERVAL_S", "3.0").strip()
+            try:
+                self._flush_interval_s = max(0.0, float(raw_iv))
+            except ValueError:
+                self._flush_interval_s = 3.0
+
         self._lock = threading.Lock()
+        self._daily_turns: dict[tuple[Path | None, str], list[dict[str, Any]]] = {}
+        self._dirty_keys: set[tuple[Path, str]] = set()
+        self._flush_timer: threading.Timer | None = None
 
     def _resolve_logs_dir(self) -> Path | None:
         if self._explicit_logs_dir is not None:
@@ -158,25 +179,18 @@ class TelemetryAggregator:
             return None
         return DEFAULT_LOGS_DIR
 
-    def record_turn(
-        self,
-        turn_payload: dict[str, Any],
-        *,
-        print_terminal: bool = True,
-        date_str: str | None = None,
-    ) -> dict[str, Any]:
-        """Persist turn into daily ``summary_YYYY-MM-DD.json`` & ``report_YYYY-MM-DD.md`` and print box."""
-        day = date_str or datetime.now(_VN_TZ).strftime("%Y-%m-%d")
-        logs_dir = self._resolve_logs_dir()
+    def _load_day_turns_unlocked(
+        self, logs_dir: Path | None, day: str
+    ) -> list[dict[str, Any]]:
+        key = (logs_dir, day)
+        cached = self._daily_turns.get(key)
+        if cached is not None:
+            return cached
 
-        with self._lock:
-            turns: list[dict[str, Any]] = []
-            json_path = (
-                logs_dir / f"summary_{day}.json" if logs_dir is not None else None
-            )
-            md_path = logs_dir / f"report_{day}.md" if logs_dir is not None else None
-
-            if json_path is not None and json_path.is_file():
+        turns: list[dict[str, Any]] = []
+        if logs_dir is not None:
+            json_path = logs_dir / f"summary_{day}.json"
+            if json_path.is_file():
                 try:
                     existing = json.loads(json_path.read_text(encoding="utf-8"))
                     if isinstance(existing, dict) and isinstance(
@@ -190,42 +204,120 @@ class TelemetryAggregator:
                         exc,
                     )
 
+            # Merge any buffered JSONL entries newer than summary_*.json
+            jsonl_path = logs_dir / f"turns_{day}.jsonl"
+            if jsonl_path.is_file():
+                seen_ids = {int(t.get("turn_id", 0)) for t in turns}
+                try:
+                    for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        if isinstance(obj, dict) and int(obj.get("turn_id", 0)) not in seen_ids:
+                            turns.append(obj)
+                            seen_ids.add(int(obj.get("turn_id", 0)))
+                except Exception as exc:
+                    logger.warning("Could not read JSONL buffer %s: %s", jsonl_path, exc)
+
+        self._daily_turns[key] = turns
+        return turns
+
+    def _schedule_flush_unlocked(self) -> None:
+        if self._flush_timer is not None and self._flush_timer.is_alive():
+            return
+        timer = threading.Timer(self._flush_interval_s, self.flush_reports)
+        timer.daemon = True
+        timer.start()
+        self._flush_timer = timer
+
+    def _write_summary_files(
+        self, logs_dir: Path, day: str, turns: list[dict[str, Any]]
+    ) -> None:
+        try:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            summary = self.compute_summary(turns, date_str=day)
+            bundle = {"summary": summary, "turns": turns}
+
+            json_path = logs_dir / f"summary_{day}.json"
+            tmp_json = logs_dir / f".summary_{day}.json.tmp"
+            tmp_json.write_text(
+                json.dumps(bundle, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp_json.replace(json_path)
+
+            md_path = logs_dir / f"report_{day}.md"
+            md_content = self.render_markdown_report(summary, turns)
+            tmp_md = logs_dir / f".report_{day}.md.tmp"
+            tmp_md.write_text(md_content, encoding="utf-8")
+            tmp_md.replace(md_path)
+        except Exception as exc:
+            logger.warning(
+                "Failed to write telemetry log files in %s: %s", logs_dir, exc
+            )
+
+    def flush_reports(self) -> None:
+        """Flush all dirty daily ``summary_*.json`` & ``report_*.md`` snapshots to disk."""
+        snapshots: list[tuple[Path, str, list[dict[str, Any]]]] = []
+        with self._lock:
+            self._flush_timer = None
+            dirty = list(self._dirty_keys)
+            self._dirty_keys.clear()
+            for logs_dir, day in dirty:
+                turns = list(self._daily_turns.get((logs_dir, day), ()))
+                snapshots.append((logs_dir, day, turns))
+
+        for logs_dir, day, turns in snapshots:
+            self._write_summary_files(logs_dir, day, turns)
+
+    def record_turn(
+        self,
+        turn_payload: dict[str, Any],
+        *,
+        print_terminal: bool = True,
+        date_str: str | None = None,
+    ) -> dict[str, Any]:
+        """Append turn to O(1) JSONL buffer and schedule/write daily JSON & Markdown reports."""
+        day = date_str or datetime.now(_VN_TZ).strftime("%Y-%m-%d")
+        logs_dir = self._resolve_logs_dir()
+
+        immediate_snapshot: list[dict[str, Any]] | None = None
+        with self._lock:
+            turns = self._load_day_turns_unlocked(logs_dir, day)
             next_turn_id = max((int(t.get("turn_id", 0)) for t in turns), default=0) + 1
             record = dict(turn_payload)
             record["turn_id"] = next_turn_id
             turns.append(record)
 
-            summary = self.compute_summary(turns, date_str=day)
-            bundle = {"summary": summary, "turns": turns}
-
-            if logs_dir is not None and json_path is not None and md_path is not None:
+            if logs_dir is not None:
                 try:
                     logs_dir.mkdir(parents=True, exist_ok=True)
-                    tmp_json = logs_dir / f".summary_{day}.json.tmp"
-                    tmp_json.write_text(
-                        json.dumps(bundle, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-                    tmp_json.replace(json_path)
-
-                    md_content = self.render_markdown_report(summary, turns)
-                    tmp_md = logs_dir / f".report_{day}.md.tmp"
-                    tmp_md.write_text(md_content, encoding="utf-8")
-                    tmp_md.replace(md_path)
+                    jsonl_path = logs_dir / f"turns_{day}.jsonl"
+                    with jsonl_path.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                 except Exception as exc:
-                    logger.warning(
-                        "Failed to write telemetry log files in %s: %s", logs_dir, exc
-                    )
+                    logger.warning("Failed to append telemetry JSONL in %s: %s", logs_dir, exc)
 
-            if print_terminal and (
-                logs_dir is not None or os.getenv("TELEMETRY_PRINT_IN_TESTS") == "1"
-            ):
-                try:
-                    print(self.format_terminal_box(record), flush=True)
-                except Exception as exc:
-                    logger.warning("Failed to print telemetry box: %s", exc)
+                if self._flush_interval_s <= 0.0:
+                    immediate_snapshot = list(turns)
+                else:
+                    self._dirty_keys.add((logs_dir, day))
+                    self._schedule_flush_unlocked()
 
-            return record
+        if immediate_snapshot is not None and logs_dir is not None:
+            self._write_summary_files(logs_dir, day, immediate_snapshot)
+
+        # Print terminal box OUTSIDE the mutex so concurrent Warm requests never block each other
+        if print_terminal and (
+            logs_dir is not None or os.getenv("TELEMETRY_PRINT_IN_TESTS") == "1"
+        ):
+            try:
+                print(self.format_terminal_box(record), flush=True)
+            except Exception as exc:
+                logger.warning("Failed to print telemetry box: %s", exc)
+
+        return record
 
     @staticmethod
     def compute_summary(
@@ -551,6 +643,7 @@ class TelemetryAggregator:
 
 
 _DEFAULT_AGGREGATOR = TelemetryAggregator()
+atexit.register(_DEFAULT_AGGREGATOR.flush_reports)
 
 
 def get_aggregator() -> TelemetryAggregator:
