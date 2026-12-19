@@ -396,7 +396,7 @@ def _call(name: str, args=None, auth=None, db_path: Path | None = None) -> dict:
 # 1. Tool Definitions & Schema Compliance
 # --------------------------------------------------------------------------- #
 def test_tool_definitions_max_four_and_no_auth_params():
-    assert len(TOOLS) == 5
+    assert len(TOOLS) == 6
     names = [t["function"]["name"] for t in TOOLS]
     assert names == [
         "search_knowledge",
@@ -404,6 +404,7 @@ def test_tool_definitions_max_four_and_no_auth_params():
         "get_bookings",
         "search_customer",
         "get_owner_info",
+        "tim_san_gan_nhat",
     ]
     for tool in TOOLS:
         fn = tool["function"]
@@ -414,6 +415,13 @@ def test_tool_definitions_max_four_and_no_auth_params():
         assert "ma_chu_san" not in props
         assert "owner_id" not in props
         assert "db_path" not in props
+    nearest_props = next(
+        t["function"]["parameters"]["properties"]
+        for t in TOOLS
+        if t["function"]["name"] == "tim_san_gan_nhat"
+    )
+    for forbidden in ("customer_id", "vido", "kinhdo", "lat", "lon", "latitude", "longitude"):
+        assert forbidden not in nearest_props
 
 
 # --------------------------------------------------------------------------- #
@@ -463,14 +471,13 @@ def test_search_fields_with_rules_and_events(tmp_db: Path):
 
 
 # --------------------------------------------------------------------------- #
-# 3. search_customer (staff/admin & customer self-lookup)
+# 3. search_customer (admin & customer self-lookup)
 # --------------------------------------------------------------------------- #
-def test_search_customer_staff_and_admin(tmp_db: Path):
-    staff = {"role": "staff"}
+def test_search_customer_admin(tmp_db: Path):
     admin = {"role": "admin"}
 
     by_id = _call(
-        "search_customer", {"customer_id": "KH001"}, auth=staff, db_path=tmp_db
+        "search_customer", {"customer_id": "KH001"}, auth=admin, db_path=tmp_db
     )
     assert by_id["ok"] is True and by_id["count"] == 1
     assert by_id["data"][0]["TenKhach"] == "Nguyễn Văn An"
@@ -481,10 +488,10 @@ def test_search_customer_staff_and_admin(tmp_db: Path):
     )
     assert by_phone["ok"] is True and by_phone["data"][0]["MaKhach"] == "KH002"
 
-    by_kw = _call("search_customer", {"keyword": "đống đa"}, auth=staff, db_path=tmp_db)
+    by_kw = _call("search_customer", {"keyword": "đống đa"}, auth=admin, db_path=tmp_db)
     assert by_kw["ok"] is True and by_kw["data"][0]["MaKhach"] == "KH001"
 
-    empty = _call("search_customer", {}, auth=staff, db_path=tmp_db)
+    empty = _call("search_customer", {}, auth=admin, db_path=tmp_db)
     assert empty["ok"] is False
 
 
@@ -553,9 +560,9 @@ def test_get_bookings_history_detail_stats(tmp_db: Path):
 
 
 def test_non_existent_customer_and_booking(tmp_db: Path):
-    staff = {"role": "staff"}
+    admin = {"role": "admin"}
     assert _call(
-        "search_customer", {"customer_id": "KH999"}, auth=staff, db_path=tmp_db
+        "search_customer", {"customer_id": "KH999"}, auth=admin, db_path=tmp_db
     ) == {
         "ok": True,
         "data": [],
@@ -565,7 +572,7 @@ def test_non_existent_customer_and_booking(tmp_db: Path):
         _call(
             "get_bookings",
             {"action": "stats", "customer_id": "KH999"},
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -574,7 +581,7 @@ def test_non_existent_customer_and_booking(tmp_db: Path):
         _call(
             "get_bookings",
             {"action": "detail", "booking_id": "PD999"},
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -614,6 +621,16 @@ def test_rbac_denies_missing_auth_context(tmp_db: Path):
             "get_bookings",
             {"action": "stats"},
             auth={"role": "customer"},
+            db_path=tmp_db,
+        )["ok"]
+        is False
+    )
+    # Removed 'staff' role must be strictly rejected
+    assert (
+        _call(
+            "get_bookings",
+            {"action": "stats"},
+            auth={"role": "staff"},
             db_path=tmp_db,
         )["ok"]
         is False
@@ -990,20 +1007,20 @@ def test_llm_input_coercion_and_limit_clamping(tmp_db: Path):
 
 
 def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
-    staff = {"role": "staff"}
+    admin = {"role": "admin"}
 
     # Unknown tool
-    assert _call("drop_database", {}, auth=staff, db_path=tmp_db)["ok"] is False
+    assert _call("drop_database", {}, auth=admin, db_path=tmp_db)["ok"] is False
     # Invalid action / bad date / inverted date range / bad bool
     assert (
-        _call("get_bookings", {"action": "delete"}, auth=staff, db_path=tmp_db)["ok"]
+        _call("get_bookings", {"action": "delete"}, auth=admin, db_path=tmp_db)["ok"]
         is False
     )
     assert (
         _call(
             "get_bookings",
             {"action": "history", "customer_id": "KH001", "date_from": "2026-02-30"},
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -1017,7 +1034,7 @@ def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
                 "date_from": "2026-10-30",
                 "date_to": "2026-10-01",
             },
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -1045,7 +1062,7 @@ def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
     sqli2 = _call(
         "search_customer",
         {"customer_id": "KH001' UNION SELECT * FROM ChuSan --"},
-        auth=staff,
+        auth=admin,
         db_path=tmp_db,
     )
     assert sqli2 == {"ok": True, "data": [], "count": 0}
@@ -1063,7 +1080,7 @@ def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
 
 
 # --------------------------------------------------------------------------- #
-# 8. New Queries: field_types, passes, upcoming events (5-7d), availability, staff stats
+# 8. New Queries: field_types, passes, upcoming events (5-7d), availability, admin stats
 # --------------------------------------------------------------------------- #
 def test_no_duplicate_indexes_after_init(tmp_db: Path):
     with database.ai_readonly_connection(tmp_db) as conn:
@@ -1172,25 +1189,140 @@ def test_field_availability_public_zero_pii_and_excludes_cancelled(tmp_db: Path)
     assert res_cancelled["data"]["KhungGioDaDat"] == []
 
 
-def test_staff_system_wide_bookings_and_customer_isolation(tmp_db: Path):
-    staff = {"role": "staff"}
+def test_admin_system_wide_bookings_and_customer_isolation(tmp_db: Path):
+    admin = {"role": "admin"}
     cust = {"role": "customer", "customer_id": "KH001"}
 
-    # Staff can query all pending TT01 bookings across the whole system
+    # Admin can query all pending TT01 bookings across the whole system
     pending = _call(
         "get_bookings",
         {"action": "history", "status": "TT01"},
-        auth=staff,
+        auth=admin,
         db_path=tmp_db,
     )
     assert (
         pending["ok"] is True and pending["count"] == 2
     )  # PD004 (KH001) + PD002 (KH002)
 
-    # Staff can query system-wide stats without customer_id
-    sys_stats = _call("get_bookings", {"action": "stats"}, auth=staff, db_path=tmp_db)
+    # Admin can query system-wide stats without customer_id
+    sys_stats = _call("get_bookings", {"action": "stats"}, auth=admin, db_path=tmp_db)
     assert sys_stats["ok"] is True and sys_stats["data"]["TongSoPhieu"] == 4
 
     # Customer omitting customer_id ONLY sees their own stats (3 bookings, NOT 4)
     cust_stats = _call("get_bookings", {"action": "stats"}, auth=cust, db_path=tmp_db)
     assert cust_stats["ok"] is True and cust_stats["data"]["TongSoPhieu"] == 3
+
+
+# --------------------------------------------------------------------------- #
+# 8. tim_san_gan_nhat (Haversine Nearest Fields + RBAC + Overlap + Formatter)
+# --------------------------------------------------------------------------- #
+def test_tim_san_gan_nhat_haversine_service_overlap_and_rbac(tmp_db: Path):
+    import ai_model
+    from functions.table_formatter import format_sql_tool_tables
+
+    # Populate coordinates in tmp_db: KH001 at Cau Giay, SB01 at exact same point (0 km),
+    # SB02 at Dong Da (~4.5 km), SB03 is TT06 (closed)
+    conn = sqlite3.connect(tmp_db)
+    try:
+        conn.execute(
+            "UPDATE KhachHang SET ViDo = 21.0362, KinhDo = 105.7906 WHERE MaKhach = 'KH001'"
+        )
+        conn.execute(
+            "UPDATE KhachHang SET ViDo = 21.0181, KinhDo = 105.8299 WHERE MaKhach = 'KH002'"
+        )
+        conn.execute(
+            "UPDATE San SET ViDo = 21.0362, KinhDo = 105.7906 WHERE MaSan = 'SB01'"
+        )
+        conn.execute(
+            "UPDATE San SET ViDo = 21.0181, KinhDo = 105.8299 WHERE MaSan = 'SB02'"
+        )
+        conn.execute(
+            "UPDATE San SET ViDo = 21.0362, KinhDo = 105.7906 WHERE MaSan = 'SB03'"
+        )
+        conn.execute("INSERT INTO DichVu VALUES ('DV9', 'Hỗ trợ tổ chức giải đấu')")
+        conn.executemany(
+            "INSERT INTO San_DichVu VALUES (?, ?)",
+            [("SB01", "DV9"), ("SB02", "DV9"), ("SB03", "DV9")],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1) Guest denied
+    guest_res = _call("tim_san_gan_nhat", {"dich_vu": "tổ chức giải đấu"}, auth=None, db_path=tmp_db)
+    assert guest_res["ok"] is False
+
+    # 2) LLM attempting to pass coordinates or customer_id is strictly rejected
+    cust1 = {"role": "customer", "customer_id": "KH001"}
+    tampered = _call(
+        "tim_san_gan_nhat",
+        {"vido": 21.0, "kinhdo": 105.8},
+        auth=cust1,
+        db_path=tmp_db,
+    )
+    assert tampered["ok"] is False
+
+    # 3) KH001 at 10:00-11:00 on 2026-10-22 (no overlap) -> SB01 first ("Cùng khu vực (< 1 km)"), SB02 second, SB03 excluded (TT06)
+    res_kh1 = _call(
+        "tim_san_gan_nhat",
+        {
+            "dich_vu": "tổ chức giải đấu",
+            "ngay": "2026-10-22",
+            "gio_bat_dau": "10:00",
+            "gio_ket_thuc": "11:00",
+            "limit": 5,
+        },
+        auth=cust1,
+        db_path=tmp_db,
+    )
+    assert res_kh1["ok"] is True and res_kh1["count"] == 2
+    assert [r["MaSan"] for r in res_kh1["data"]] == ["SB01", "SB02"]
+    assert res_kh1["data"][0]["KhoangCach"] == "Cùng khu vực (< 1 km)"
+    assert res_kh1["data"][1]["KhoangCachKm"] > 0
+
+    # 4) KH002 at same slot -> SB02 is 0 km first, SB01 second (different order!)
+    cust2 = {"role": "customer", "customer_id": "KH002"}
+    res_kh2 = _call(
+        "tim_san_gan_nhat",
+        {
+            "dich_vu": "tổ chức giải đấu",
+            "ngay": "2026-10-22",
+            "gio_bat_dau": "10:00",
+            "gio_ket_thuc": "11:00",
+            "limit": 5,
+        },
+        auth=cust2,
+        db_path=tmp_db,
+    )
+    assert res_kh2["ok"] is True and [r["MaSan"] for r in res_kh2["data"]] == ["SB02", "SB01"]
+
+    # 5) Overlap check: SB01 is booked 07:00-09:00 on 2026-10-22 (PD001, TT02) -> excluded for 08:00-09:00
+    res_busy = _call(
+        "tim_san_gan_nhat",
+        {
+            "dich_vu": "tổ chức giải đấu",
+            "ngay": "2026-10-22",
+            "gio_bat_dau": "08:00",
+            "gio_ket_thuc": "09:00",
+        },
+        auth=cust1,
+        db_path=tmp_db,
+    )
+    assert res_busy["ok"] is True and [r["MaSan"] for r in res_busy["data"]] == ["SB02"]
+
+    # 6) Formatter produces exact 5 columns requested
+    raw_json = execute_tool(
+        "tim_san_gan_nhat",
+        {"dich_vu": "tổ chức giải đấu", "ngay": "2026-10-22", "gio_bat_dau": "10:00", "gio_ket_thuc": "11:00"},
+        auth_context=cust1,
+        db_path=tmp_db,
+    )
+    tables = format_sql_tool_tables("tim_san_gan_nhat", {}, raw_json)
+    assert len(tables) == 1
+    assert tables[0]["columns"] == ["Tên sân", "Địa chỉ", "Giờ mở cửa", "Giá/giờ", "Khoảng cách"]
+    assert "Cùng khu vực (< 1 km)" in tables[0]["markdown"]
+
+    # 7) Cache is strictly bypassed for nearest-field queries
+    q = "tôi muốn 5 sân gần tôi nhất, chơi cùng giờ và có dịch vụ tổ chức giải đấu"
+    assert ai_model._is_strong_sql_lookup(q) is True
+    assert ai_model._is_cache_eligible_query(q, []) is False

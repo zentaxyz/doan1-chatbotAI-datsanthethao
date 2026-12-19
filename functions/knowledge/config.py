@@ -15,6 +15,9 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 KNOWLEDGE_DIR = PROJECT_ROOT / "knowledge"
 ONNX_CACHE_DIR = PROJECT_ROOT / "models" / "onnx"
+OCR_CACHE_DIR = PROJECT_ROOT / ".ocr_cache"
+OCR_BACKEND = "ocria-nano"
+OCR_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 MODEL_ID = "intfloat/multilingual-e5-small"
 E5_ONNX_MODEL_ID = "intfloat/multilingual-e5-small-int8"
@@ -47,9 +50,21 @@ UPSERT_BATCH_SIZE = 500
 DELETE_BATCH_SIZE = 1000
 MANIFEST_PAGE_SIZE = 5000
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
 DEFAULT_MIN_SCORE = 0.80
 DEFAULT_RELATIVE_MARGIN = 0.045
-DEFAULT_RERANK_MIN_SCORE = 0.22
+RAG_MIN_RERANK_SCORE = _env_float("RAG_MIN_RERANK_SCORE", 0.4)
+RAG_MAX_TOP_K = 3
+DEFAULT_RERANK_MIN_SCORE = RAG_MIN_RERANK_SCORE
 AUDIENCE_FALLBACK_SCORE = 0.50
 RERANK_CANDIDATE_CAP = 12
 MAX_SECTION_CHARS = 3500
@@ -60,12 +75,15 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".txt": "txt",
     ".md": "md",
     ".markdown": "md",
+    **{ext: "image" for ext in sorted(OCR_EXTENSIONS)},
 }
 AUDIENCE_RULES: tuple[tuple[str, str], ...] = (
     ("CHỦ SÂN", "chu_san"),
     ("KHÁCH HÀNG", "khach_hang"),
 )
 DEFAULT_AUDIENCE = "chung"
+ADMIN_AUDIENCE = "admin"
+PRIVATE_KNOWLEDGE_DIR_NAME = "private_company_knowledge"
 PIPELINE_VERSION = "4-onnx-e5-jina-rerank"
 _EMBED_INCLUDED_KEYS: frozenset[str] = frozenset({"doc_title", "chapter", "article"})
 

@@ -359,10 +359,17 @@ def test_fallback_allows_policy_question_mentioning_sport_field():
 def test_search_knowledge_parses_json_str_and_hides_internal_errors(monkeypatch):
     from tools import tool_executor as te
 
-    calls: list[tuple[str, str | None]] = []
+    calls: list[tuple[str, str | None, bool]] = []
 
-    def fake_search(query, top_k=4, audience=None, hybrid=True, expand=True):
-        calls.append((query, audience))
+    def fake_search(
+        query,
+        top_k=4,
+        audience=None,
+        allow_private=False,
+        hybrid=True,
+        expand=True,
+    ):
+        calls.append((query, audience, allow_private))
         return [
             {
                 "content": "Chu kỳ đối soát 15 ngày.",
@@ -377,9 +384,16 @@ def test_search_knowledge_parses_json_str_and_hides_internal_errors(monkeypatch)
     out = te.execute_tool(
         "search_knowledge", '{"query": "chu kỳ đối soát", "audience": "chu_san"}'
     )
-    assert calls == [("chu kỳ đối soát", "chu_san")]
+    assert calls == [("chu kỳ đối soát", "chu_san", False)]
     assert "Chu kỳ đối soát 15 ngày." in out
     assert SOURCES_DELIMITER in out
+
+    te.execute_tool(
+        "search_knowledge",
+        {"query": "bảng lương", "audience": "admin"},
+        auth_context={"role": "admin"},
+    )
+    assert calls[-1] == ("bảng lương", "admin", True)
 
     def broken_search(*args, **kwargs):
         raise RuntimeError("secret internal path C:\\db\\chroma")
@@ -517,9 +531,15 @@ def test_ollama_chat_keeps_tools_num_ctx_and_keep_alive_stable_across_all_steps(
     assert len(recorded_calls) == 2
     for call in recorded_calls:
         # Prefix-critical params must stay constant across all steps (no KV cache bust)
-        assert call["tools"] is ai_model.TOOLS
+        assert call["tools"] == recorded_calls[0]["tools"]
         assert call["options"]["num_ctx"] == ai_model.OLLAMA_NUM_CTX
+        assert call["options"]["num_predict"] == ai_model.OLLAMA_NUM_PREDICT
         assert call["keep_alive"] == ai_model.OLLAMA_KEEP_ALIVE
+        assert call["think"] is False
+    # Pure SQL turn must NOT include search_knowledge
+    tool_names = [t["function"]["name"] for t in recorded_calls[0]["tools"]]
+    assert "search_knowledge" not in tool_names
+    assert "search_fields" in tool_names
     assert meta["prompt_eval_counts"] == [1250, 85]
 
 

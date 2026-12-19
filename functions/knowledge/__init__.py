@@ -1,6 +1,7 @@
 """Modular LlamaIndex RAG knowledge package (ONNX E5 + bm25s + ONNX Jina Reranker v2)."""
 
 from .config import (
+    ADMIN_AUDIENCE,
     AUDIENCE_FALLBACK_SCORE,
     AUDIENCE_RULES,
     CHUNK_MAX_CHARS,
@@ -12,11 +13,17 @@ from .config import (
     KNOWLEDGE_DIR,
     MODEL_ID,
     MODEL_MAX_TOKENS,
+    OCR_BACKEND,
+    OCR_CACHE_DIR,
+    OCR_EXTENSIONS,
     ONNX_CACHE_DIR,
     PASSAGE_PREFIX,
     PIPELINE_VERSION,
+    PRIVATE_KNOWLEDGE_DIR_NAME,
     PROJECT_ROOT,
     QUERY_PREFIX,
+    RAG_MAX_TOP_K,
+    RAG_MIN_RERANK_SCORE,
     RERANK_CANDIDATE_CAP,
     RERANK_MAX_TOKENS,
     RERANKER_MODEL_ID,
@@ -29,7 +36,13 @@ from .config import (
     SourceFile,
     SyncReport,
 )
-from .loaders import build_nodes, detect_audience, load_pages
+from .loaders import (
+    build_nodes,
+    detect_audience,
+    get_ocr_parser,
+    is_private_source_path,
+    load_pages,
+)
 from .models import (
     E5Embedder,
     E5LlamaEmbedding,
@@ -56,6 +69,7 @@ from .vector import (
 )
 
 __all__ = [
+    "ADMIN_AUDIENCE",
     "AUDIENCE_FALLBACK_SCORE",
     "AUDIENCE_RULES",
     "CHUNK_MAX_CHARS",
@@ -67,11 +81,17 @@ __all__ = [
     "KNOWLEDGE_DIR",
     "MODEL_ID",
     "MODEL_MAX_TOKENS",
+    "OCR_BACKEND",
+    "OCR_CACHE_DIR",
+    "OCR_EXTENSIONS",
     "ONNX_CACHE_DIR",
     "PASSAGE_PREFIX",
     "PIPELINE_VERSION",
+    "PRIVATE_KNOWLEDGE_DIR_NAME",
     "PROJECT_ROOT",
     "QUERY_PREFIX",
+    "RAG_MAX_TOP_K",
+    "RAG_MIN_RERANK_SCORE",
     "RERANKER_MODEL_ID",
     "RERANK_CANDIDATE_CAP",
     "RERANK_MAX_TOKENS",
@@ -93,10 +113,12 @@ __all__ = [
     "get_embed_model",
     "get_embedder",
     "get_index",
+    "get_ocr_parser",
     "get_reranker",
     "get_retriever",
     "get_vector_store",
     "invalidate_bm25_cache",
+    "is_private_source_path",
     "load_manifest",
     "load_pages",
     "scan_knowledge_dir",

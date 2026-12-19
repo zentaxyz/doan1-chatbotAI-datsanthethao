@@ -17,6 +17,7 @@ from typing import Any, Literal
 import redis
 
 from .config import CacheConfig, load_cache_config
+from utils.telemetry import get_current_tracer
 
 logger = logging.getLogger(__name__)
 
@@ -602,16 +603,23 @@ class HybridResponseCache:
     def get(self, query: str, *, scope: str | None = None) -> CacheLookupResult:
         """Check L1 Exact -> L2 Semantic cache. Always fails gracefully on Redis errors."""
         started = time.perf_counter()
+        tracer = get_current_tracer()
         if not self.enabled:
+            if tracer is not None:
+                tracer.record_cache("BYPASS", 0.0, None)
             return CacheLookupResult(hit=False, hit_type="miss", latency_ms=0.0)
 
         normalized = normalize_query(query)
         if not normalized:
+            if tracer is not None:
+                tracer.record_cache("BYPASS", 0.0, None)
             return CacheLookupResult(hit=False, hit_type="miss", latency_ms=0.0)
 
         if self.circuit_open:
             self._inc_stat("circuit_skips")
             self._inc_stat("misses")
+            if tracer is not None:
+                tracer.record_cache("BYPASS", 0.0, None)
             return CacheLookupResult(hit=False, hit_type="miss", latency_ms=0.0)
 
         exact_key = self._exact_key(normalized, scope=scope)
@@ -621,6 +629,8 @@ class HybridResponseCache:
             latency_ms = (time.perf_counter() - started) * 1000.0
             self._inc_stat("exact_hits")
             self._inc_stat("total_lookup_ms", latency_ms)
+            if tracer is not None:
+                tracer.record_cache("L1_HIT", latency_ms, None)
             logger.info("Cache HIT [exact] latency_ms=%.2f key=%s", latency_ms, exact_key)
             return CacheLookupResult(
                 hit=True,
@@ -641,6 +651,8 @@ class HybridResponseCache:
 
         if sem_answer is not None and sem_sources is not None:
             self._inc_stat("semantic_hits")
+            if tracer is not None:
+                tracer.record_cache("L2_HIT", latency_ms, similarity)
             # Promote L2 hit into L1 exact cache for sub-millisecond future hits
             self._set_exact(exact_key, query.strip(), sem_answer, sem_sources)
             logger.info(
@@ -661,6 +673,8 @@ class HybridResponseCache:
             )
 
         self._inc_stat("misses")
+        if tracer is not None:
+            tracer.record_cache("MISS", latency_ms, similarity)
         logger.debug(
             "Cache MISS latency_ms=%.2f best_similarity=%s",
             latency_ms,

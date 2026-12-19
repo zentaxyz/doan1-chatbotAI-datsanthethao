@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Chatbot Telemetry Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --blue: #38bdf8;
+      --blue-bg: rgba(56, 189, 248, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.15);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.16);
+      --purple: #a78bfa;
+      --purple-bg: rgba(167, 139, 250, 0.15);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 24px 40px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .title-group h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+    .title-group .subtitle {
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 3px;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    select, button {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    select:focus, button:focus { outline: 1px solid var(--blue); }
+    button:hover { border-color: var(--blue); }
+    button.active {
+      background: var(--blue-bg);
+      border-color: var(--blue);
+      color: var(--blue);
+      font-weight: 600;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .live-pill.on { border-color: var(--green); color: var(--green); }
+    .live-pill.on .live-dot {
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px 16px;
+    }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 8px;
+    }
+    .kpi-value {
+      font-size: 26px;
+      font-weight: 700;
+      line-height: 1.15;
+    }
+    .kpi-sub {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .charts-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    @media (max-width: 1024px) {
+      .charts-grid { grid-template-columns: 1fr; }
+    }
+    .chart-card h3 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .chart-card h3 span {
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--muted);
+    }
+    .chart-wrap {
+      position: relative;
+      height: 240px;
+    }
+
+    .table-card {
+      padding: 16px;
+    }
+    .table-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .table-header h3 {
+      margin: 0;
+      font-size: 15px;
+    }
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .table-scroll {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-2);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      white-space: nowrap;
+    }
+    th, td {
+      padding: 9px 11px;
+      text-align: left;
+      border-bottom: 1px solid rgba(51, 65, 85, 0.55);
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: #162033;
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.06); }
+    tbody tr.row-error { background: rgba(239, 68, 68, 0.12); }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .b-green { background: var(--green-bg); color: var(--green); }
+    .b-blue { background: var(--blue-bg); color: var(--blue); }
+    .b-amber { background: var(--amber-bg); color: var(--amber); }
+    .b-red { background: var(--red-bg); color: var(--red); }
+    .b-purple { background: var(--purple-bg); color: var(--purple); }
+    .b-muted { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
+
+    .text-ok { color: var(--green); }
+    .text-warn { color: var(--amber); }
+    .text-danger { color: var(--red); font-weight: 700; }
+
+    .empty-banner {
+      display: none;
+      padding: 28px;
+      text-align: center;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      margin-bottom: 18px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <h1>AI Chatbot Telemetry Dashboard</h1>
+      <div class="subtitle" id="statusLine">Đang tải dữ liệu...</div>
+    </div>
+    <div class="controls">
+      <select id="dateSelect" title="Chọn ngày log"></select>
+      <button id="refreshBtn" type="button">Làm mới</button>
+      <label class="live-pill on" id="liveToggle" title="Tự động cập nhật mỗi 3 giây">
+        <span class="live-dot"></span>
+        <span>Auto-refresh (3s)</span>
+      </label>
+    </div>
+  </header>
+
+  <div class="empty-banner" id="emptyBanner">
+    Chưa có dữ liệu telemetry cho ngày này. Hãy gửi thử một câu hỏi ở giao diện chat để log tự động xuất hiện.
+  </div>
+
+  <section class="kpi-grid">
+    <div class="card">
+      <div class="kpi-label">Tổng lượt &amp; Tỷ lệ OK</div>
+      <div class="kpi-value" id="kpiTurns">—</div>
+      <div class="kpi-sub" id="kpiTurnsSub">—</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Redis Cache Hit Rate</div>
+      <div class="kpi-value" id="kpiCache">—</div>
+      <div class="kpi-sub" id="kpiCacheSub">—</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Độ trễ (Avg / P95)</div>
+      <div class="kpi-value" id="kpiLatency">—</div>
+      <div class="kpi-sub" id="kpiLatencySub">—</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Tốc độ Local LLM</div>
+      <div class="kpi-value" id="kpiSpeed">—</div>
+      <div class="kpi-sub" id="kpiSpeedSub">—</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Áp lực Context (num_ctx)</div>
+      <div class="kpi-value" id="kpiCtx">—</div>
+      <div class="kpi-sub" id="kpiCtxSub">—</div>
+    </div>
+  </section>
+
+  <section class="charts-grid" id="chartsSection">
+    <div class="card chart-card">
+      <h3>Độ trễ theo từng lượt <span>Total ms vs TTFT ms</span></h3>
+      <div class="chart-wrap"><canvas id="latencyChart"></canvas></div>
+    </div>
+    <div class="card chart-card">
+      <h3>Phân bố luồng xử lý (Route) <span>Cache vs RAG / SQL / Hybrid</span></h3>
+      <div class="chart-wrap"><canvas id="routeChart"></canvas></div>
+    </div>
+    <div class="card chart-card">
+      <h3>Phân bổ Token đầu vào <span>System / Context / History / Query</span></h3>
+      <div class="chart-wrap"><canvas id="tokenChart"></canvas></div>
+    </div>
+    <div class="card chart-card">
+      <h3>Điểm chất lượng (0.0 – 1.0) <span>L2 Semantic Score vs RAG Top-1</span></h3>
+      <div class="chart-wrap"><canvas id="scoreChart"></canvas></div>
+    </div>
+  </section>
+
+  <section class="card table-card">
+    <div class="table-header">
+      <h3 id="tableTitle">Chi tiết từng lượt</h3>
+      <div class="filters">
+        <select id="filterRole">
+          <option value="ALL">Role: Tất cả</option>
+          <option value="Admin">Admin</option>
+          <option value="ChuSan">ChuSan</option>
+          <option value="KhachHang">KhachHang</option>
+        </select>
+        <select id="filterRoute">
+          <option value="ALL">Route: Tất cả</option>
+          <option value="cache_l1">cache_l1</option>
+          <option value="cache_l2">cache_l2</option>
+          <option value="rag">rag</option>
+          <option value="sql">sql</option>
+          <option value="hybrid">hybrid</option>
+          <option value="direct">direct</option>
+        </select>
+        <select id="filterCache">
+          <option value="ALL">Cache: Tất cả</option>
+          <option value="L1_HIT">L1_HIT</option>
+          <option value="L2_HIT">L2_HIT</option>
+          <option value="MISS">MISS</option>
+          <option value="BYPASS">BYPASS</option>
+        </select>
+        <button id="toggleErrors" type="button">Chỉ lỗi / SQL retry</button>
+        <button id="toggleSlow" type="button">Chậm (&gt; 2000ms)</button>
+      </div>
+    </div>
+
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th class="num">#</th>
+            <th>Giờ</th>
+            <th>Role</th>
+            <th>Route</th>
+            <th>Query</th>
+            <th>Status</th>
+            <th class="num">Total (ms)</th>
+            <th>Cache</th>
+            <th class="num">Pipeline (ms)</th>
+            <th class="num">L2 Score</th>
+            <th class="num">RAG Top1</th>
+            <th>SQL (Rows/Retry)</th>
+            <th class="num">TTFT / LLM (ms)</th>
+            <th class="num">Tok/s</th>
+            <th class="num">Tokens (In/Out/Tot)</th>
+            <th class="num">% Ctx</th>
+            <th>Breakdown (Sys/Ctx/Hist/Q)</th>
+          </tr>
+        </thead>
+        <tbody id="turnsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <script>
+    const state = {
+      selectedDate: null,
+      summary: null,
+      turns: [],
+      autoRefresh: true,
+      onlyErrors: false,
+      onlySlow: false,
+      inFlight: false,
+      charts: {}
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function esc(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function fmt(val, digits = 2, suffix = "") {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+      const n = Number(val);
+      return (digits === 0 ? Math.round(n).toString() : n.toFixed(digits)) + suffix;
+    }
+
+    function getTodayVN() {
+      const now = new Date();
+      const vn = new Date(now.getTime() + (now.getTimezoneOffset() + 420) * 60000);
+      return vn.toISOString().slice(0, 10);
+    }
+
+    async function loadDates() {
+      try {
+        const res = await fetch("/api/logs/dates");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const today = getTodayVN();
+        const dates = Array.from(new Set([today, ...(data.dates || [])])).sort().reverse();
+
+        const select = $("dateSelect");
+        const prev = state.selectedDate || today;
+        select.innerHTML = dates
+          .map((d) => `<option value="${esc(d)}">${esc(d)}${d === today ? " (Hôm nay)" : ""}</option>`)
+          .join("");
+
+        state.selectedDate = dates.includes(prev) ? prev : dates[0];
+        select.value = state.selectedDate;
+      } catch (err) {
+        $("statusLine").textContent = `Không tải được danh sách ngày: ${err.message}`;
+      }
+    }
+
+    async function loadData() {
+      if (state.inFlight) return;
+      state.inFlight = true;
+      try {
+        const q = state.selectedDate ? `?date=${encodeURIComponent(state.selectedDate)}` : "";
+        const res = await fetch(`/api/logs/data${q}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const payload = await res.json();
+
+        state.summary = payload.summary || null;
+        state.turns = Array.isArray(payload.turns) ? payload.turns : [];
+
+        renderAll();
+        const nowStr = new Date().toLocaleTimeString("vi-VN", { hour12: false });
+        $("statusLine").textContent = `Ngày ${state.selectedDate || getTodayVN()} • ${state.turns.length} lượt • Cập nhật lúc ${nowStr}`;
+      } catch (err) {
+        $("statusLine").textContent = `Lỗi tải dữ liệu: ${err.message}`;
+      } finally {
+        state.inFlight = false;
+      }
+    }
+
+    function renderAll() {
+      const hasData = state.turns.length > 0 && state.summary;
+      $("emptyBanner").style.display = hasData ? "none" : "block";
+      renderKPIs(state.summary);
+      renderCharts(state.summary, state.turns);
+      renderTable(state.turns);
+    }
+
+    function renderKPIs(s) {
+      if (!s) {
+        ["kpiTurns", "kpiCache", "kpiLatency", "kpiSpeed", "kpiCtx"].forEach((id) => ($(id).textContent = "—"));
+        ["kpiTurnsSub", "kpiCacheSub", "kpiLatencySub", "kpiSpeedSub", "kpiCtxSub"].forEach((id) => ($(id).textContent = "Chưa có dữ liệu"));
+        return;
+      }
+      const c = s.cache || {};
+      const lat = s.latency_ms || {};
+      const acc = s.accuracy || {};
+      const tok = s.tokens || {};
+
+      $("kpiTurns").innerHTML = `${s.total_turns ?? 0} <span class="badge ${(s.error_turns || 0) > 0 ? "b-red" : "b-green"}">${fmt(s.ok_rate_pct, 1, "%")} OK</span>`;
+      $("kpiTurnsSub").textContent = `OK: ${s.ok_turns ?? 0} | Lỗi: ${s.error_turns ?? 0} | SQL retry: ${acc.total_sql_retries ?? 0}`;
+
+      $("kpiCache").textContent = fmt(c.hit_rate_pct, 1, "%");
+      $("kpiCacheSub").textContent = `L1: ${c.l1_hits ?? 0} | L2: ${c.l2_hits ?? 0} | Miss: ${c.misses ?? 0} | Bypass: ${c.bypasses ?? 0} (Avg ${fmt(c.avg_cache_ms, 1, "ms")})`;
+
+      $("kpiLatency").textContent = fmt(lat.avg_total_ms, 0, " ms");
+      $("kpiLatencySub").textContent = `Non-Cache: ${fmt(lat.avg_total_non_cache_ms, 0, " ms")} | P95: ${fmt(lat.p95_total_ms, 0, " ms")} | Pipe: ${fmt(lat.avg_pipeline_ms, 0, " ms")}`;
+
+      const llmN = lat.llm_turns ?? 0;
+      $("kpiSpeed").textContent = fmt(tok.avg_tokens_per_sec, 1, " tok/s");
+      $("kpiSpeedSub").textContent = `TTFT: ${fmt(lat.avg_ttft_ms, 0, " ms")} | LLM: ${fmt(lat.avg_llm_ms, 0, " ms")} (n=${llmN})`;
+      const ctxPct = tok.avg_context_usage_pct;
+      const ctxEl = $("kpiCtx");
+      ctxEl.textContent = fmt(ctxPct, 1, "%");
+      ctxEl.className = "kpi-value " + (ctxPct >= 80 ? "text-danger" : ctxPct >= 60 ? "text-warn" : "");
+      $("kpiCtxSub").textContent = `Avg In/Out: ${fmt(tok.avg_prompt_tokens, 0)} / ${fmt(tok.avg_completion_tokens, 0)} tok | RAG Top1: ${fmt(acc.avg_rag_top1_score, 3)}`;
+    }
+
+    function upsertChart(key, canvasId, config) {
+      if (typeof Chart === "undefined") {
+        $("chartsSection").style.display = "none";
+        return;
+      }
+      if (state.charts[key]) {
+        state.charts[key].data = config.data;
+        state.charts[key].update("none");
+        return;
+      }
+      const ctx = $(canvasId).getContext("2d");
+      state.charts[key] = new Chart(ctx, config);
+    }
+
+    function renderCharts(summary, turns) {
+      const commonGrid = { color: "rgba(148, 163, 184, 0.12)" };
+      const commonTick = { color: "#94a3b8", font: { size: 11 } };
+      const labels = turns.map((t) => `#${t.turn_id}`);
+
+      // 1. Latency Line Chart
+      upsertChart("latency", "latencyChart", {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            {
+              label: "Total (ms)",
+              data: turns.map((t) => t.total_ms ?? null),
+              borderColor: "#38bdf8",
+              backgroundColor: "rgba(56, 189, 248, 0.15)",
+              tension: 0.25,
+              fill: true,
+              pointRadius: 3
+            },
+            {
+              label: "TTFT (ms)",
+              data: turns.map((t) => (t.llm ? t.llm.ttft_ms : null)),
+              borderColor: "#f59e0b",
+              backgroundColor: "transparent",
+              tension: 0.25,
+              spanGaps: true,
+              pointRadius: 3
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12 } } },
+          scales: {
+            x: { ticks: commonTick, grid: commonGrid },
+            y: { beginAtZero: true, ticks: commonTick, grid: commonGrid }
+          }
+        }
+      });
+
+      // 2. Route Distribution Doughnut
+      const rDist = (summary && summary.route_distribution) || {};
+      const routeKeys = ["cache_l1", "cache_l2", "rag", "sql", "hybrid", "direct"];
+      const routeColors = ["#22c55e", "#10b981", "#38bdf8", "#a78bfa", "#f59e0b", "#64748b"];
+      upsertChart("route", "routeChart", {
+        type: "doughnut",
+        data: {
+          labels: routeKeys,
+          datasets: [{
+            data: routeKeys.map((k) => rDist[k] || 0),
+            backgroundColor: routeColors,
+            borderColor: "#1e293b",
+            borderWidth: 2
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: {
+            legend: { position: "right", labels: { color: "#cbd5e1", boxWidth: 12, padding: 12 } }
+          }
+        }
+      });
+
+      // 3. Token Breakdown Stacked Bar (LLM turns only)
+      const llmTurns = turns.filter((t) => t.llm && t.llm.token_breakdown);
+      upsertChart("tokens", "tokenChart", {
+        type: "bar",
+        data: {
+          labels: llmTurns.map((t) => `#${t.turn_id}`),
+          datasets: [
+            { label: "System", data: llmTurns.map((t) => t.llm.token_breakdown.system_tokens || 0), backgroundColor: "#64748b" },
+            { label: "Context (RAG/SQL)", data: llmTurns.map((t) => t.llm.token_breakdown.context_tokens || 0), backgroundColor: "#38bdf8" },
+            { label: "History", data: llmTurns.map((t) => t.llm.token_breakdown.history_tokens || 0), backgroundColor: "#a78bfa" },
+            { label: "User Query", data: llmTurns.map((t) => t.llm.token_breakdown.user_query_tokens || 0), backgroundColor: "#22c55e" }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12 } } },
+          scales: {
+            x: { stacked: true, ticks: commonTick, grid: commonGrid },
+            y: { stacked: true, beginAtZero: true, ticks: commonTick, grid: commonGrid }
+          }
+        }
+      });
+
+      // 4. Scores Chart (L2 Semantic vs RAG Top-1)
+      upsertChart("scores", "scoreChart", {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            {
+              label: "L2 Semantic Score",
+              data: turns.map((t) => (t.cache && typeof t.cache.l2_score === "number" ? t.cache.l2_score : null)),
+              borderColor: "#22c55e",
+              backgroundColor: "#22c55e",
+              showLine: false,
+              pointRadius: 5
+            },
+            {
+              label: "RAG Top-1 Score",
+              data: turns.map((t) => (t.accuracy && typeof t.accuracy.rag_top1_score === "number" ? t.accuracy.rag_top1_score : null)),
+              borderColor: "#a78bfa",
+              backgroundColor: "#a78bfa",
+              showLine: false,
+              pointRadius: 5,
+              pointStyle: "rectRot"
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12 } } },
+          scales: {
+            x: { ticks: commonTick, grid: commonGrid },
+            y: { min: 0, max: 1, ticks: commonTick, grid: commonGrid }
+          }
+        }
+      });
+    }
+
+    function cacheBadge(status) {
+      if (status === "L1_HIT" || status === "L2_HIT") return `<span class="badge b-green">${esc(status)}</span>`;
+      if (status === "MISS") return `<span class="badge b-amber">MISS</span>`;
+      return `<span class="badge b-muted">${esc(status || "BYPASS")}</span>`;
+    }
+
+    function routeBadge(route) {
+      const map = {
+        cache_l1: "b-green",
+        cache_l2: "b-green",
+        rag: "b-blue",
+        sql: "b-purple",
+        hybrid: "b-amber",
+        direct: "b-muted"
+      };
+      return `<span class="badge ${map[route] || "b-muted"}">${esc(route)}</span>`;
+    }
+
+    function renderTable(turns) {
+      const roleVal = $("filterRole").value;
+      const routeVal = $("filterRoute").value;
+      const cacheVal = $("filterCache").value;
+
+      const filtered = turns
+        .filter((t) => {
+          const cStatus = (t.cache && t.cache.status) || "BYPASS";
+          const retries = (t.accuracy && t.accuracy.sql_retries) || 0;
+          if (roleVal !== "ALL" && t.role !== roleVal) return false;
+          if (routeVal !== "ALL" && t.route !== routeVal) return false;
+          if (cacheVal !== "ALL" && cStatus !== cacheVal) return false;
+          if (state.onlyErrors && t.status === "ok" && retries === 0) return false;
+          if (state.onlySlow && Number(t.total_ms || 0) <= 2000) return false;
+          return true;
+        })
+        .slice()
+        .reverse(); // Lượt mới nhất lên đầu
+
+      $("tableTitle").textContent = `Chi tiết từng lượt (${filtered.length} / ${turns.length})`;
+      const tbody = $("turnsBody");
+
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="17" style="text-align:center;color:var(--muted);padding:20px;">Không có lượt nào khớp bộ lọc.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered
+        .map((t) => {
+          const c = t.cache || {};
+          const acc = t.accuracy || {};
+          const llm = t.llm;
+          const isErr = t.status !== "ok";
+          const totalMs = Number(t.total_ms || 0);
+          const totalCls = totalMs > 3000 ? "text-danger" : totalMs > 2000 ? "text-warn" : "";
+
+          const rawQuery = String(t.query || "").trim();
+          const shortQuery = rawQuery.length > 35 ? rawQuery.slice(0, 34) + "…" : (rawQuery || "—");
+          const sqlHasData = acc.sql_rows !== null && acc.sql_rows !== undefined;
+          const retries = acc.sql_retries || 0;
+          const sqlCell =
+            sqlHasData || retries > 0
+              ? `${sqlHasData ? acc.sql_rows : 0} / ${retries > 0 ? `<span class="badge b-amber">${retries}</span>` : "0"}`
+              : "—";
+
+          let ttftLlm = "—";
+          let tps = "—";
+          let tokCell = "—";
+          let pctCell = "—";
+          let bdCell = "—";
+
+          if (llm) {
+            const callsTag = llm.llm_calls > 1 ? ` (${llm.llm_calls}x)` : "";
+            ttftLlm = `${fmt(llm.ttft_ms, 0)} / ${fmt(llm.llm_ms, 0)}${callsTag}`;
+            tps = fmt(llm.tokens_per_sec, 1);
+            tokCell = `${fmt(llm.prompt_tokens, 0)} / ${fmt(llm.completion_tokens, 0)} / ${fmt(llm.total_tokens, 0)}`;
+            const pct = Number(llm.context_usage_pct || 0);
+            const pctCls = pct >= 80 ? "text-danger" : pct >= 60 ? "text-warn" : "";
+            pctCell = `<span class="${pctCls}">${fmt(pct, 1, "%")}</span>`;
+            if (llm.token_breakdown) {
+              const b = llm.token_breakdown;
+              bdCell = `${fmt(b.system_tokens, 0)}/${fmt(b.context_tokens, 0)}/${fmt(b.history_tokens, 0)}/${fmt(b.user_query_tokens, 0)}`;
+            }
+          }
+
+          return `
+            <tr class="${isErr ? "row-error" : ""}">
+              <td class="num mono">${esc(t.turn_id)}</td>
+              <td class="mono">${esc(t.timestamp)}</td>
+              <td>${esc(t.role)}</td>
+              <td>${routeBadge(t.route)}</td>
+              <td title="${esc(rawQuery)}">${esc(shortQuery)}</td>
+              <td><span class="badge ${isErr ? "b-red" : "b-green"}">${esc(t.status)}</span></td>
+              <td class="num mono ${totalCls}">${fmt(t.total_ms, 1)}</td>
+              <td>${cacheBadge(c.status)} <span class="mono" style="color:var(--muted)">(${fmt(c.cache_ms, 1)}ms)</span></td>
+              <td class="num mono">${fmt(t.pipeline_ms, 1)}</td>
+              <td class="num mono">${fmt(c.l2_score, 4)}</td>
+              <td class="num mono">${fmt(acc.rag_top1_score, 4)}</td>
+              <td class="mono">${sqlCell}</td>
+              <td class="num mono">${ttftLlm}</td>
+              <td class="num mono">${tps}</td>
+              <td class="num mono">${tokCell}</td>
+              <td class="num mono">${pctCell}</td>
+              <td class="mono" style="color:var(--muted)">${bdCell}</td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+
+    // Event bindings
+    $("dateSelect").addEventListener("change", (e) => {
+      state.selectedDate = e.target.value;
+      loadData();
+    });
+    $("refreshBtn").addEventListener("click", async () => {
+      await loadDates();
+      await loadData();
+    });
+    $("liveToggle").addEventListener("click", () => {
+      state.autoRefresh = !state.autoRefresh;
+      $("liveToggle").classList.toggle("on", state.autoRefresh);
+    });
+    ["filterRole", "filterRoute", "filterCache"].forEach((id) => {
+      $(id).addEventListener("change", () => renderTable(state.turns));
+    });
+    $("toggleErrors").addEventListener("click", (e) => {
+      state.onlyErrors = !state.onlyErrors;
+      e.currentTarget.classList.toggle("active", state.onlyErrors);
+      renderTable(state.turns);
+    });
+    $("toggleSlow").addEventListener("click", (e) => {
+      state.onlySlow = !state.onlySlow;
+      e.currentTarget.classList.toggle("active", state.onlySlow);
+      renderTable(state.turns);
+    });
+
+    // Init + Auto-refresh loop
+    (async function init() {
+      await loadDates();
+      await loadData();
+      setInterval(() => {
+        if (state.autoRefresh && document.visibilityState === "visible") {
+          loadData();
+        }
+      }, 3000);
+    })();
+  </script>
+</body>
+</html>

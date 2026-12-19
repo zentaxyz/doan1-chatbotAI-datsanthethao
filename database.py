@@ -71,13 +71,16 @@ CREATE INDEX IF NOT EXISTS idx_sukien_masan             ON SuKien(MaSan, NgayBat
 CREATE INDEX IF NOT EXISTS idx_thanhtoan_maphieu        ON LichSuThanhToan(MaPhieu, ThoiGianThanhToan DESC);
 CREATE INDEX IF NOT EXISTS idx_vethang_masan            ON VeThang(MaSan);
 
-CREATE VIEW IF NOT EXISTS v_ai_san AS
+DROP VIEW IF EXISTS v_ai_san;
+CREATE VIEW v_ai_san AS
 SELECT
     s.MaSan,
     s.TenSan,
     s.MaLoaiSan,
     l.TenLoaiSan,
-    s.Diachi,
+    s.Diachi AS Diachi,
+    s.ViDo,
+    s.KinhDo,
     s.GioBatDau,
     s.GioKetThuc,
     s.GiaTheoGio,
@@ -140,7 +143,8 @@ FROM VeThang v
 JOIN San s ON s.MaSan = v.MaSan
 LEFT JOIN LoaiSan l ON l.MaLoaiSan = s.MaLoaiSan;
 
-CREATE VIEW IF NOT EXISTS v_ai_khach_hang AS
+DROP VIEW IF EXISTS v_ai_khach_hang;
+CREATE VIEW v_ai_khach_hang AS
 SELECT
     MaKhach,
     TenKhach,
@@ -148,7 +152,9 @@ SELECT
     Email,
     GioiTinh,
     NgaySinh,
-    Diachi
+    Diachi,
+    ViDo,
+    KinhDo
 FROM KhachHang;
 
 CREATE VIEW IF NOT EXISTS v_ai_phieu_dat AS
@@ -315,10 +321,26 @@ LEFT JOIN (
 """
 
 
+def _ensure_coordinate_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add ViDo/KinhDo REAL columns to San and KhachHang if missing."""
+    for table in ("San", "KhachHang"):
+        existing_cols = {
+            str(row["name"]).lower()
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if not existing_cols:
+            continue
+        if "vido" not in existing_cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN ViDo REAL")
+        if "kinhdo" not in existing_cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN KinhDo REAL")
+
+
 def init_ai_schema(db_path: str | Path | None = None) -> None:
     """Khởi tạo bộ index và 11 AI readonly views (v_ai_*) một cách idempotent."""
     conn = connect_sqlite(db_path)
     try:
+        _ensure_coordinate_columns(conn)
         conn.executescript(AI_SCHEMA_SQL)
         conn.commit()
     finally:
@@ -345,14 +367,6 @@ def auth_connection(
         yield conn
     finally:
         conn.close()
-
-
-def _normalize_admin_role(quyen: str | None) -> str:
-    """Ánh xạ cột Quyen trong bảng Admin sang vai trò RBAC nội bộ."""
-    cleaned = (quyen or "").strip().lower()
-    if cleaned in {"staff", "nhanvien", "nhân viên"}:
-        return "staff"
-    return "admin"
 
 
 def authenticate_admin(
@@ -382,7 +396,7 @@ def authenticate_admin(
     return {
         "ma_admin": str(row["MaAdmin"]),
         "quyen": quyen,
-        "role": _normalize_admin_role(quyen),
+        "role": "admin",
     }
 
 

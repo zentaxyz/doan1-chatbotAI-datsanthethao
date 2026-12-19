@@ -14,7 +14,10 @@ import bm25s
 from llama_index.core.schema import MetadataMode
 from llama_index.core.vector_stores.types import VectorStoreQuery
 
+from utils.telemetry import get_current_tracer
+
 from .config import (
+    ADMIN_AUDIENCE,
     AUDIENCE_FALLBACK_SCORE,
     DEFAULT_AUDIENCE,
     DEFAULT_MIN_SCORE,
@@ -24,7 +27,7 @@ from .config import (
     RERANK_CANDIDATE_CAP,
     RetrievedChunk,
 )
-from .loaders import _nfc
+from .loaders import _nfc, is_private_source_path
 from .models import (
     E5Embedder,
     JinaReranker,
@@ -318,6 +321,7 @@ def _select_and_expand(
     use_reranker: bool,
     rerank_min_score: float | None,
     active_reranker: JinaReranker | None,
+    raw_top1_holder: list[float] | None = None,
 ) -> list[RetrievedChunk]:
     if not raw_hits:
         return []
@@ -328,6 +332,8 @@ def _select_and_expand(
         rr_scores = active_reranker.score_pairs(
             query, [_heading_prefixed_text(doc, meta) for _, doc, meta, _ in pool]
         )
+        if rr_scores and raw_top1_holder is not None:
+            raw_top1_holder.append(float(max(rr_scores)))
         for (cid, doc, meta, dist), rr_score in sorted(
             zip(pool, rr_scores), key=lambda x: x[1], reverse=True
         ):
@@ -396,12 +402,23 @@ def _select_and_expand(
     return results
 
 
+def _is_private_meta(meta: dict[str, Any] | None) -> bool:
+    if not meta:
+        return False
+    return (
+        str(meta.get("audience") or "").strip().lower() == ADMIN_AUDIENCE
+        or bool(meta.get("is_private"))
+        or is_private_source_path(str(meta.get("source_path") or ""))
+    )
+
+
 def search_knowledge(
     query: str,
     top_k: int = 5,
     *,
     where: dict[str, Any] | None = None,
     audience: str | None = None,
+    allow_private: bool = False,
     hybrid: bool = False,
     expand: bool = True,
     min_score: float | None = DEFAULT_MIN_SCORE,
@@ -412,11 +429,17 @@ def search_knowledge(
     embedder: E5Embedder | None = None,
     reranker: JinaReranker | None = None,
 ) -> list[RetrievedChunk]:
-    """Retrieve the ``top_k`` most relevant chunks/articles (LlamaIndex + bm25s + ONNX Jina Reranker)."""
+    """Retrieve the ``top_k`` most relevant chunks/articles (LlamaIndex + bm25s + ONNX Jina Reranker).
+
+    Private documents inside ``private_company_knowledge/`` (``audience='admin'``)
+    are strictly hidden unless ``allow_private=True`` is explicitly passed by the backend.
+    """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
     if top_k < 1:
         raise ValueError("top_k must be >= 1")
+    if not allow_private and audience == ADMIN_AUDIENCE:
+        return []
 
     col = _resolve_collection(collection)
     total = col.count()
@@ -429,6 +452,8 @@ def search_knowledge(
     active_reranker = (reranker or get_reranker()) if use_reranker else None
     cleaned_query = query.strip()
 
+    raw_top1_scores: list[float] = []
+
     def _run_once(aud: str | None) -> list[RetrievedChunk]:
         raw_hits = _fetch_candidates(
             col,
@@ -436,12 +461,14 @@ def search_knowledge(
             top_k=top_k,
             total=total,
             space=space,
-            effective_where=_merge_where(where, aud),
+            effective_where=_merge_where(where, aud, allow_private=allow_private),
             hybrid=hybrid,
             expand=expand,
             use_reranker=use_reranker,
             active_embedder=active_embedder,
         )
+        if not allow_private:
+            raw_hits = [hit for hit in raw_hits if not _is_private_meta(hit[2])]
         return _select_and_expand(
             col,
             total,
@@ -456,6 +483,7 @@ def search_knowledge(
             use_reranker=use_reranker,
             rerank_min_score=rerank_min_score,
             active_reranker=active_reranker,
+            raw_top1_holder=raw_top1_scores,
         )
 
     results = _run_once(audience)
@@ -472,6 +500,14 @@ def search_knowledge(
             unfiltered and unfiltered[0]["score"] > results[0]["score"] + 0.08
         ):
             results = unfiltered
+    tracer = get_current_tracer()
+    if tracer is not None:
+        observed_top1 = (
+            results[0]["score"]
+            if results
+            else (max(raw_top1_scores) if raw_top1_scores else None)
+        )
+        tracer.record_rag_score(observed_top1)
     return results
 
 
