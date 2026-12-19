@@ -14,6 +14,8 @@ import bm25s
 from llama_index.core.schema import MetadataMode
 from llama_index.core.vector_stores.types import VectorStoreQuery
 
+from utils.telemetry import get_current_tracer
+
 from .config import (
     ADMIN_AUDIENCE,
     AUDIENCE_FALLBACK_SCORE,
@@ -319,6 +321,7 @@ def _select_and_expand(
     use_reranker: bool,
     rerank_min_score: float | None,
     active_reranker: JinaReranker | None,
+    raw_top1_holder: list[float] | None = None,
 ) -> list[RetrievedChunk]:
     if not raw_hits:
         return []
@@ -329,6 +332,8 @@ def _select_and_expand(
         rr_scores = active_reranker.score_pairs(
             query, [_heading_prefixed_text(doc, meta) for _, doc, meta, _ in pool]
         )
+        if rr_scores and raw_top1_holder is not None:
+            raw_top1_holder.append(float(max(rr_scores)))
         for (cid, doc, meta, dist), rr_score in sorted(
             zip(pool, rr_scores), key=lambda x: x[1], reverse=True
         ):
@@ -447,6 +452,8 @@ def search_knowledge(
     active_reranker = (reranker or get_reranker()) if use_reranker else None
     cleaned_query = query.strip()
 
+    raw_top1_scores: list[float] = []
+
     def _run_once(aud: str | None) -> list[RetrievedChunk]:
         raw_hits = _fetch_candidates(
             col,
@@ -476,6 +483,7 @@ def search_knowledge(
             use_reranker=use_reranker,
             rerank_min_score=rerank_min_score,
             active_reranker=active_reranker,
+            raw_top1_holder=raw_top1_scores,
         )
 
     results = _run_once(audience)
@@ -492,6 +500,14 @@ def search_knowledge(
             unfiltered and unfiltered[0]["score"] > results[0]["score"] + 0.08
         ):
             results = unfiltered
+    tracer = get_current_tracer()
+    if tracer is not None:
+        observed_top1 = (
+            results[0]["score"]
+            if results
+            else (max(raw_top1_scores) if raw_top1_scores else None)
+        )
+        tracer.record_rag_score(observed_top1)
     return results
 
 

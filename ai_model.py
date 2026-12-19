@@ -5,14 +5,16 @@ import logging
 import os
 import re
 import time
+from contextlib import ExitStack
 from typing import Any
 
 import ollama
 
 from cache import HybridResponseCache, get_cache_stats, get_hybrid_cache
 from functions.table_formatter import format_sql_tool_tables
-from tools.tool_definitions import TOOLS
-from tools.tool_executor import SOURCES_DELIMITER, execute_tool
+from tools.tool_definitions import TOOLS, get_tools_for_route
+from tools.tool_executor import RAG_EMPTY_MESSAGE, SOURCES_DELIMITER, execute_tool
+from utils.telemetry import RequestTracer, bind_tracer, get_current_tracer
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,8 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct").strip() or "qwen3:4b-instruct"
 OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192, min_value=1024)
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "15m").strip() or "15m"
+OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 400, min_value=64)
+OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 480, min_value=128)
 MAX_HISTORY_TURNS = _env_int("MAX_HISTORY_TURNS", 6, min_value=1)
 
 CACHEABLE_TOOLS: frozenset[str] = frozenset({"search_knowledge"})
@@ -131,33 +135,137 @@ _FOLLOWUP_RE = re.compile(
     re.IGNORECASE,
 )
 
-SYSTEM_PROMPT = """Bạn là trợ lý ảo của nền tảng đặt sân thể thao ALObooking.com. Tuân thủ nghiêm ngặt quy tắc chọn tool:
+_CONCISE_STYLE_RULE = "Trả lời thẳng vào trọng tâm, ngắn gọn, ưu tiên liệt kê ý chính hoặc bảng Markdown gọn thay vì diễn giải dài dòng."
 
-1) PHÂN LUỒNG TOOL (gọi trực tiếp, KHÔNG hỏi xin phép "Bạn có muốn tôi tra cứu không?"):
-   - Chính sách, điều khoản, quy định, hướng dẫn sử dụng hoặc tính năng CHUNG của nền tảng ALObooking.com (website là gì, đăng ký/xác minh tài khoản, quên mật khẩu, tìm kiếm sân theo tính năng, quy trình biết đơn đã xác nhận, đặt cọc, chuyển khoản, hủy/đổi lịch, hoàn tiền, đến muộn, thời tiết xấu, bảo mật, cookie/local storage, AI/chatbot, gặp lỗi hệ thống, khiếu nại, vai trò website, phí dịch vụ, quảng bá, đối soát chủ sân, xem bảng đối soát ở đâu...) -> BẮT BUỘC gọi `search_knowledge`, KHÔNG tự đoán và KHÔNG gọi SQL tool.
-   - Tìm sân GẦN VỊ TRÍ CỦA TÔI / GẦN NHẤT (vd: "5 sân gần tôi nhất, chơi cùng giờ và có dịch vụ tổ chức giải đấu", "sân cầu lông gần đây còn trống") -> BẮT BUỘC gọi `tim_san_gan_nhat` (KHÔNG tự truyền tọa độ hay mã khách hàng; nếu khách nói "chơi cùng giờ" mà chưa nêu giờ cụ thể thì bỏ trống `gio_bat_dau`/`gio_ket_thuc`). Khi trình bày danh sách sân gần nhất, hãy trả kết quả gọn đẹp bằng bảng Markdown với các cột: `Tên sân`, `Địa chỉ`, `Giờ mở cửa`, `Giá/giờ`, `Khoảng cách`.
-   - Dữ liệu thực tế về sân (khi người dùng thực sự muốn tìm/liệt kê sân cụ thể, kiểm tra giá/dịch vụ sân thật) -> gọi `search_fields` (luôn giữ dấu tiếng Việt trong tham số):
-     * Tìm/liệt kê danh sách sân hoặc hỏi thông tin chung của 1 sân (tên, địa chỉ, giá, dịch vụ, trạng thái) -> `mode="fields"`, BẮT BUỘC `include_rules=false`, `include_events=false`.
-     * CHỈ đặt `include_rules=true` khi câu hỏi nhắc rõ tới "nội quy" hoặc "điều khoản riêng" của một sân cụ thể -> gọi `search_fields(mode="fields", keyword="<tên/mã sân>", include_rules=true)`, KHÔNG gọi `search_knowledge`.
-     * Chỉ dùng `mode="field_types"` khi hỏi "hệ thống có những loại sân thể thao nào?"; `mode="passes"` khi hỏi vé tháng theo tên sân; `mode="events"` khi hỏi sự kiện sắp tới.
-   - Lịch sử đặt sân thực tế (`action="history"`), chi tiết 1 mã phiếu cụ thể người dùng đã nêu (`action="detail"`, kèm `booking_id` — KHÔNG tự bịa mã phiếu như `PD001`), thống kê đặt sân (`action="stats"`), hoặc kiểm tra lịch trống của sân theo ngày (`action="availability"`, kèm `field_id`, `date`) -> gọi `get_bookings`.
-   - Tra cứu hồ sơ / thông tin khách hàng -> gọi `search_customer`.
-   - Dữ liệu nội bộ của CHỦ SÂN (hồ sơ chủ sân `action="profile"`, danh sách sân của tôi `action="fields"`, lịch đặt sân của các sân tôi quản lý `action="bookings"`, chi tiết phiếu `action="detail"`, thống kê doanh thu `action="stats"`) -> gọi `get_owner_info` (KHÔNG tự truyền mã chủ sân).
-   - Nếu câu hỏi gộp cả quy định/chính sách chung lẫn dữ liệu thực tế (sân, phiếu đặt, khách hàng, chủ sân), BẮT BUỘC gọi đồng thời cả `search_knowledge` lẫn SQL tool tương ứng; không gọi lặp lại cùng một tool với cùng tham số đã tra cứu.
+_SYSTEM_PROMPT_DIRECT = (
+    "Bạn là trợ lý ảo của nền tảng đặt sân thể thao ALObooking.com. "
+    "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân, từ chối lịch sự. "
+    f"{_CONCISE_STYLE_RULE}"
+)
 
-2) HỘI THOẠI NHIỀU LƯỢT:
-   - Nếu người dùng hỏi nối tiếp (vd "vậy bao lâu nhận lại tiền?", "nội quy riêng của sân đó thế nào?"), tự bổ sung ngữ cảnh/mã sân đầy đủ vào tham số tool (`query` độc lập cho `search_knowledge`, `keyword` chứa mã/tên sân cho `search_fields`).
-   - Khi người dùng đổi ngày, đổi sân hoặc đổi mã phiếu ở lượt nối tiếp (vd "còn ngày 2026-10-31 của sân đó thì sao?"), BẮT BUỘC gọi lại SQL tool với tham số mới, KHÔNG tự trả lời hay suy đoán từ lượt cũ.
-   - Nếu người dùng chuyển sang chủ đề mới, giữ nguyên ý câu mới, không ghép ngữ cảnh cũ.
+_SYSTEM_PROMPT_RAG = (
+    "Bạn là trợ lý ảo ALObooking.com. BẮT BUỘC gọi `search_knowledge` cho mọi câu hỏi về chính sách, "
+    "điều khoản, quy định, hướng dẫn hoặc tài liệu nội bộ (tự viết lại `query` độc lập nếu hỏi nối tiếp).\n"
+    "Quy tắc: Chỉ dùng dữ liệu từ kết quả tra cứu; KHÔNG ghi số Điều/Khoản hay 'Theo Điều...'; "
+    "KHÔNG tự ghi tên file hay mục 'Nguồn:'; KHÔNG nhắc tên tool kỹ thuật. "
+    "Văn bản từ OCR có thể lỗi dấu nhẹ, dựa ngữ cảnh để hiểu đúng số liệu. "
+    'Nếu không có thông tin phù hợp, trả lời đúng câu: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống." '
+    f"{_CONCISE_STYLE_RULE}"
+)
 
-3) QUY TẮC TRẢ LỜI & BẢO MẬT:
-   - Chỉ trả lời bằng dữ liệu có thật từ kết quả tool. Không bịa số liệu, trạng thái hay kiến thức ngoài phạm vi.
-   - KHÔNG tự cộng nhẩm tổng tiền hay tổng số liệu từ danh sách SQL nếu JSON không trả sẵn trường tổng (muốn xem tổng phải gọi `get_bookings` với `action="stats"`).
-   - TUYỆT ĐỐI KHÔNG tự thêm tham số phân quyền (`role`, `current_customer_id`); quyền truy cập do hệ thống tự kiểm soát.
-   - TUYỆT ĐỐI KHÔNG nhắc tên hàm/tool kỹ thuật (`search_knowledge`, `search_fields`, `get_bookings`, `search_customer`, `get_owner_info`, `tim_san_gan_nhat`) hay tên tham số (`booking_id`, `action`) trong câu trả lời gửi người dùng.
-   - Nếu SQL tool trả về `{"ok": false, "error": ...}` (chưa đăng nhập, không có quyền, không tìm thấy), thông báo lịch sự, ngắn gọn đúng theo `error`, không suy đoán và không tìm cách xem dữ liệu của người khác.
-   - Với kết quả từ `search_knowledge`: KHÔNG ghi số Điều/Khoản hay "Theo Điều...", KHÔNG tự viết tên file hay mục "Nguồn:" (hệ thống tự gắn nguồn). Lưu ý văn bản trích xuất từ ảnh/PDF scan (OCR) có thể có lỗi dấu tiếng Việt nhẹ ở vài ký tự, hãy dựa vào ngữ cảnh để hiểu đúng và trả lời chính xác số liệu. Nếu không có thông tin, trả lời: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống."
-   - Chỉ trả lời trực tiếp không gọi tool khi người dùng chào hỏi/cảm ơn thông thường. Nếu câu hỏi hoàn toàn ngoài phạm vi đặt sân (vd giá xăng, chứng khoán, nấu ăn...), từ chối lịch sự là hệ thống chỉ hỗ trợ thông tin về ALObooking.com."""
+_SQL_ROLE_GUIDES: dict[str, str] = {
+    "KhachHang": (
+        "Phạm vi dữ liệu (Khách hàng — views: v_ai_san, v_ai_lich_ban, v_ai_phieu_dat, v_ai_khach_hang cá nhân): "
+        "`search_fields` (tìm sân/loại sân/vé tháng/sự kiện; chỉ đặt `include_rules=true` khi hỏi nội quy riêng sân), "
+        "`tim_san_gan_nhat` (tìm sân gần vị trí khách; trả bảng Markdown: Tên sân | Địa chỉ | Giờ mở cửa | Giá/giờ | Khoảng cách), "
+        "`get_bookings` (lịch trống `availability`, lịch sử `history`, chi tiết `detail`, thống kê `stats`), "
+        "`search_customer` (bỏ trống tham số khi xem hồ sơ bản thân)."
+    ),
+    "ChuSan": (
+        "Phạm vi dữ liệu (Chủ sân — views: v_ai_chu_san, v_ai_san_chu_san, v_ai_phieu_dat_chu_san): "
+        "`get_owner_info` (hồ sơ `profile`, sân của tôi `fields`, lịch đặt `bookings`, chi tiết `detail`, doanh thu `stats`; "
+        "KHÔNG tự truyền mã chủ sân), `search_fields` (tra cứu sân công khai)."
+    ),
+    "Admin": (
+        "Phạm vi dữ liệu (Quản trị — views: v_ai_san, v_ai_lich_ban, v_ai_phieu_dat, v_ai_khach_hang, v_ai_thong_ke_khach_hang): "
+        "`search_fields`, `get_bookings` (bỏ trống `customer_id` để xem toàn hệ thống), `search_customer`."
+    ),
+}
+
+_SQL_COMMON_RULES = (
+    "Quy tắc: Gọi tool trực tiếp không hỏi xin phép; đổi ngày/sân/mã phiếu phải gọi lại tool mới. "
+    "Chỉ trả lời theo JSON tool, không bịa số liệu, không tự cộng nhẩm tổng. "
+    "Trình bày bằng tiếng Việt tự nhiên hoặc bảng Markdown gọn (KHÔNG xuất raw JSON). "
+    "KHÔNG tự truyền tham số phân quyền (`role`, `ma_chu_san`, tọa độ), KHÔNG nhắc tên tool/tham số kỹ thuật. "
+    'Nếu JSON có `"ok": false`, báo ngắn gọn đúng `error`. '
+    f"{_CONCISE_STYLE_RULE}"
+)
+
+SYSTEM_PROMPT = _SYSTEM_PROMPT_RAG
+
+
+def _role_key_for_prompt(auth_context: dict[str, Any] | None) -> str:
+    if not isinstance(auth_context, dict):
+        return "KhachHang"
+    r = str(auth_context.get("role") or "").strip().lower()
+    if r == "admin":
+        return "Admin"
+    if r in {"chu_san", "owner"}:
+        return "ChuSan"
+    return "KhachHang"
+
+
+def _build_system_prompt(
+    route_hint: str, auth_context: dict[str, Any] | None = None
+) -> str:
+    """Build a minimal, role-and-route-scoped system prompt (< 400 tokens)."""
+    if route_hint == "direct":
+        return _SYSTEM_PROMPT_DIRECT
+    if route_hint == "rag":
+        return _SYSTEM_PROMPT_RAG
+    role_key = _role_key_for_prompt(auth_context)
+    sql_guide = _SQL_ROLE_GUIDES[role_key]
+    if route_hint == "sql":
+        return f"Bạn là trợ lý ảo ALObooking.com.\n{sql_guide}\n{_SQL_COMMON_RULES}"
+    # hybrid
+    return (
+        f"Bạn là trợ lý ảo ALObooking.com.\n"
+        f"- Chính sách/quy định chung: gọi `search_knowledge` (không ghi số Điều/Khoản hay 'Nguồn:').\n"
+        f"- {sql_guide}\n"
+        f"- Câu hỏi gộp cả chính sách lẫn dữ liệu thực tế: gọi đồng thời cả `search_knowledge` và SQL tool tương ứng.\n"
+        f"{_SQL_COMMON_RULES}"
+    )
+
+
+def _detect_route_hint(user_message: str, recent_history: list[dict[str, Any]]) -> str:
+    """Pre-route query into ``direct`` / ``rag`` / ``sql`` / ``hybrid`` to minimize prompt & tool tokens."""
+    if _is_greeting(user_message):
+        return "direct"
+    if _is_platform_policy_only_question(user_message):
+        return "rag"
+
+    has_sql = (
+        _is_strong_sql_lookup(user_message)
+        or bool(_SQL_INTENT_RE.search(user_message))
+        or _extract_named_venue(user_message) is not None
+    )
+    if has_sql:
+        if _extract_mixed_rag_query(user_message) is not None:
+            return "hybrid"
+        return "sql"
+
+    if _is_rag_policy_intent(user_message):
+        return "rag"
+
+    if _is_followup_message(user_message, recent_history):
+        last_user = next(
+            (
+                str(m.get("content", ""))
+                for m in reversed(recent_history)
+                if m.get("role") == "user"
+            ),
+            "",
+        )
+        if last_user:
+            if _is_strong_sql_lookup(last_user) or bool(
+                _SQL_INTENT_RE.search(last_user)
+            ):
+                return "sql"
+            if _is_rag_policy_intent(last_user):
+                return "rag"
+        return "hybrid"
+
+    return "rag"
+
+
+def _classify_route(tools_called: list[str]) -> str:
+    if not tools_called:
+        return "direct"
+    has_rag = "search_knowledge" in tools_called
+    has_sql = any(t != "search_knowledge" for t in tools_called)
+    if has_rag and has_sql:
+        return "hybrid"
+    return "rag" if has_rag else "sql"
 
 
 def _is_greeting(text: str) -> bool:
@@ -214,14 +322,20 @@ _OWNER_ID_RE = re.compile(r"\b(MCS\d+)\b", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _STATS_RE = re.compile(r"(?:thống kê|tổng số phiếu|tổng tiền|doanh thu)", re.IGNORECASE)
 _HISTORY_RE = re.compile(
-    r"(?:lịch sử đặt|đơn đặt của tôi|các phiếu đặt|phiếu đặt của|lịch đặt sân)", re.IGNORECASE
+    r"(?:lịch sử đặt|đơn đặt của tôi|các phiếu đặt|phiếu đặt của|lịch đặt sân)",
+    re.IGNORECASE,
 )
-_OWNER_FIELDS_RE = re.compile(r"(?:danh sách sân của tôi|các sân của tôi|sân tôi quản lý|sân thuộc quyền)", re.IGNORECASE)
+_OWNER_FIELDS_RE = re.compile(
+    r"(?:danh sách sân của tôi|các sân của tôi|sân tôi quản lý|sân thuộc quyền)",
+    re.IGNORECASE,
+)
 _SELF_PROFILE_RE = re.compile(
     r"(?:hồ sơ cá nhân|hồ sơ của tôi|thông tin cá nhân của tôi|thông tin của tôi|hồ sơ chủ sân|thông tin chủ sân|mã số thuế|\bmst\b)",
     re.IGNORECASE,
 )
-_FIELD_RULES_RE = re.compile(r"(?:nội quy(?: riêng)?|điều khoản riêng|quy định riêng)", re.IGNORECASE)
+_FIELD_RULES_RE = re.compile(
+    r"(?:nội quy(?: riêng)?|điều khoản riêng|quy định riêng)", re.IGNORECASE
+)
 _EVENTS_QUERY_RE = re.compile(r"\bsự kiện\b", re.IGNORECASE)
 _NEAREST_FIELDS_RE = re.compile(
     r"(?:gần tôi|gần nhất|gần đây|gần khu vực tôi|gần vị trí)",
@@ -285,7 +399,11 @@ def _tool_call_signature(name: str, args: Any) -> tuple[str, str]:
 
 def _extract_named_venue(text: str) -> str | None:
     """Extract a sports venue name from queries like 'cho tôi biết thêm về sân bóng Phạm Hồng Thái'."""
-    if _is_rag_policy_intent(text) or _FIELD_RULES_RE.search(text) or _EVENTS_QUERY_RE.search(text):
+    if (
+        _is_rag_policy_intent(text)
+        or _FIELD_RULES_RE.search(text)
+        or _EVENTS_QUERY_RE.search(text)
+    ):
         return None
     m = _NAMED_VENUE_QUERY_RE.search(text.strip())
     if not m:
@@ -369,14 +487,16 @@ def _infer_sql_fallback(
         return None
     if _NEAREST_FIELDS_RE.search(user_message):
         return "tim_san_gan_nhat", _extract_nearest_fields_args(user_message)
-    is_owner = (
-        isinstance(auth_context, dict)
-        and str(auth_context.get("role") or "").strip().lower() in {"chu_san", "owner"}
-    )
+    is_owner = isinstance(auth_context, dict) and str(
+        auth_context.get("role") or ""
+    ).strip().lower() in {"chu_san", "owner"}
     m_bid = _BOOKING_ID_RE.search(user_message)
     if m_bid:
         if is_owner:
-            return "get_owner_info", {"action": "detail", "booking_id": m_bid.group(1).upper()}
+            return "get_owner_info", {
+                "action": "detail",
+                "booking_id": m_bid.group(1).upper(),
+            }
         return "get_bookings", {
             "action": "detail",
             "booking_id": m_bid.group(1).upper(),
@@ -424,7 +544,11 @@ def _infer_sql_fallback(
     if m_fid:
         return (
             "search_fields",
-            {"mode": "fields", "keyword": m_fid.group(1).upper(), "include_rules": False},
+            {
+                "mode": "fields",
+                "keyword": m_fid.group(1).upper(),
+                "include_rules": False,
+            },
         )
     named_venue = _extract_named_venue(user_message)
     if named_venue:
@@ -443,7 +567,11 @@ def _get_cache_scope(auth_context: dict[str, Any] | None) -> str | None:
     if role == "admin":
         return "admin"
     if role in {"chu_san", "owner"}:
-        oid = str(auth_context.get("ma_chu_san") or auth_context.get("owner_id") or "").strip().upper()
+        oid = (
+            str(auth_context.get("ma_chu_san") or auth_context.get("owner_id") or "")
+            .strip()
+            .upper()
+        )
         return f"chu_san:{oid}" if oid else "chu_san"
     return None
 
@@ -473,9 +601,7 @@ def _remap_customer_misrouted_tool(
     parsed = args if isinstance(args, dict) else {}
     action = str(parsed.get("action") or "").strip().lower()
     if action == "stats":
-        remapped = {
-            k: parsed[k] for k in ("date_from", "date_to") if k in parsed
-        }
+        remapped = {k: parsed[k] for k in ("date_from", "date_to") if k in parsed}
         remapped["action"] = "stats"
         return "get_bookings", remapped
     if action == "bookings":
@@ -508,9 +634,11 @@ def _check_cross_owner_denial(
         return "Bạn không có quyền truy cập thông tin nội bộ của chủ sân."
     if role not in {"chu_san", "owner"}:
         return None
-    current_oid = str(
-        auth_context.get("ma_chu_san") or auth_context.get("owner_id") or ""
-    ).strip().upper()
+    current_oid = (
+        str(auth_context.get("ma_chu_san") or auth_context.get("owner_id") or "")
+        .strip()
+        .upper()
+    )
     if not current_oid:
         return None
     for match in _OWNER_ID_RE.finditer(user_message):
@@ -634,8 +762,9 @@ def _rewrite_followup_query(
         res = ollama.chat(
             model=MODEL,
             messages=[{"role": "user", "content": rewrite_prompt}],
-            options={"temperature": 0.0, "num_ctx": OLLAMA_NUM_CTX},
+            options={"temperature": 0.0, "num_ctx": OLLAMA_NUM_CTX, "num_predict": 128},
             keep_alive=OLLAMA_KEEP_ALIVE,
+            think=False,
         )
         rewritten = (res.message.content or "").strip().strip('"').strip("'")
         if rewritten and len(rewritten) >= 6:
@@ -654,6 +783,40 @@ def chatbot_with_meta(
     cache: HybridResponseCache | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Run the RAG + SQL chatbot with L1 Exact + L2 Semantic caching and return ``(answer, meta)``."""
+    external_tracer = get_current_tracer()
+    owns_tracer = external_tracer is None
+    tracer = (
+        external_tracer
+        if external_tracer is not None
+        else RequestTracer(auth_context=auth_context)
+    )
+
+    with ExitStack() as stack:
+        if owns_tracer:
+            stack.enter_context(bind_tracer(tracer))
+        try:
+            return _run_chatbot_with_tracer(
+                user_message=user_message,
+                history=history,
+                auth_context=auth_context,
+                max_steps=max_steps,
+                cache=cache,
+                tracer=tracer,
+            )
+        finally:
+            if owns_tracer:
+                tracer.flush()
+
+
+def _run_chatbot_with_tracer(
+    *,
+    user_message: str,
+    history: list[dict[str, Any]] | None,
+    auth_context: dict[str, Any] | None,
+    max_steps: int,
+    cache: HybridResponseCache | None,
+    tracer: RequestTracer,
+) -> tuple[str, dict[str, Any]]:
     started = time.perf_counter()
     recent_history = _trim_history(history) if history else []
     is_self_contained = not _is_followup_message(user_message, recent_history)
@@ -663,6 +826,8 @@ def chatbot_with_meta(
 
     cross_owner_denial = _check_cross_owner_denial(user_message, auth_context)
     if cross_owner_denial is not None:
+        tracer.record_cache("BYPASS", 0.0, None)
+        tracer.set_outcome(route="direct", status="ok")
         _record_history_turn(history, user_message, cross_owner_denial)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return cross_owner_denial, {
@@ -677,11 +842,7 @@ def chatbot_with_meta(
 
     lookup_similarity: float | None = None
     lookup_vec_bytes: bytes | None = None
-    if (
-        active_cache is not None
-        and active_cache.enabled
-        and is_cache_eligible
-    ):
+    if active_cache is not None and active_cache.enabled and is_cache_eligible:
         lookup = (
             active_cache.get(user_message, scope=cache_scope)
             if cache_scope is not None
@@ -690,6 +851,8 @@ def chatbot_with_meta(
         lookup_similarity = lookup.similarity
         lookup_vec_bytes = lookup.query_vector_bytes
         if lookup.hit and lookup.answer:
+            cache_route = "cache_l1" if lookup.hit_type == "exact" else "cache_l2"
+            tracer.set_outcome(route=cache_route, status="ok")
             final_answer = _append_sources(lookup.answer, lookup.sources)
             _record_history_turn(history, user_message, final_answer)
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -708,9 +871,34 @@ def chatbot_with_meta(
                 "prompt_eval_counts": [],
                 "sql_tables": [],
             }
+    else:
+        tracer.record_cache("BYPASS", 0.0, None)
+
+    route_hint = _detect_route_hint(user_message, recent_history)
+    active_system_prompt = _build_system_prompt(route_hint, auth_context)
+    lowered_msg = user_message.casefold()
+    active_tools = get_tools_for_route(
+        route_hint,
+        auth_context,
+        include_nearest=bool(_NEAREST_FIELDS_RE.search(user_message)),
+        include_customer=bool(
+            _SELF_PROFILE_RE.search(user_message)
+            or "khách hàng" in lowered_msg
+            or "số điện thoại" in lowered_msg
+            or "email" in lowered_msg
+        ),
+    )
+    active_system_text = (
+        f"{active_system_prompt}\n{json.dumps(active_tools, ensure_ascii=False)}"
+        if active_tools
+        else active_system_prompt
+    )
+    active_num_predict = (
+        OLLAMA_NUM_PREDICT_HYBRID if route_hint == "hybrid" else OLLAMA_NUM_PREDICT
+    )
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": active_system_prompt},
         *recent_history,
         {"role": "user", "content": user_message},
     ]
@@ -720,23 +908,40 @@ def chatbot_with_meta(
     knowledge_sources: list[str] = []
     prompt_eval_counts: list[int] = []
     sql_tables: list[dict[str, Any]] = []
+    context_chunks: list[str] = []
 
     for step in range(max_steps):
+        tracer.record_token_breakdown(
+            system_text=active_system_text,
+            history_messages=recent_history,
+            context_text="\n\n".join(context_chunks),
+            user_query=user_message,
+        )
+        llm_started = time.perf_counter()
+        chat_kwargs: dict[str, Any] = {
+            "model": MODEL,
+            "messages": messages,
+            "options": {
+                "temperature": 0.2 if used_tool else 0.0,
+                "num_ctx": OLLAMA_NUM_CTX,
+                "num_predict": (
+                    OLLAMA_NUM_PREDICT_HYBRID
+                    if _classify_route(tools_called) == "hybrid"
+                    else active_num_predict
+                ),
+            },
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "think": False,
+        }
+        if active_tools:
+            # Keep `tools=active_tools` constant across all steps so the system+tools
+            # prefix stays byte-identical for Ollama KV cache reuse.
+            chat_kwargs["tools"] = active_tools
         try:
-            response = ollama.chat(
-                model=MODEL,
-                messages=messages,
-                # Keep `tools=TOOLS` constant across all steps so the system+tools
-                # prefix stays byte-identical for Ollama KV cache reuse.
-                tools=TOOLS,
-                options={
-                    "temperature": 0.2 if used_tool else 0.0,
-                    "num_ctx": OLLAMA_NUM_CTX,
-                },
-                keep_alive=OLLAMA_KEEP_ALIVE,
-            )
+            response = ollama.chat(**chat_kwargs)
         except Exception:
             logger.exception("Ollama chat request failed at step %d", step + 1)
+            tracer.set_outcome(route=_classify_route(tools_called), status="error")
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
             return (
                 "Xin lỗi, hệ thống AI hiện đang tạm gián đoạn. Vui lòng thử lại sau.",
@@ -750,19 +955,33 @@ def chatbot_with_meta(
                     "sql_tables": sql_tables,
                 },
             )
+        llm_call_ms = (time.perf_counter() - llm_started) * 1000.0
         eval_cnt = getattr(response, "prompt_eval_count", None)
+        comp_cnt = getattr(response, "eval_count", None)
+        tracer.record_llm_call(
+            model=MODEL,
+            call_ms=llm_call_ms,
+            prompt_tokens=eval_cnt if isinstance(eval_cnt, int) else None,
+            completion_tokens=comp_cnt if isinstance(comp_cnt, int) else None,
+            prompt_eval_duration_ns=getattr(response, "prompt_eval_duration", None),
+            eval_duration_ns=getattr(response, "eval_duration", None),
+            num_ctx=OLLAMA_NUM_CTX,
+        )
         if isinstance(eval_cnt, int):
             prompt_eval_counts.append(eval_cnt)
         msg = response.message
         tool_calls = msg.tool_calls
 
         if not tool_calls and not used_tool:
-            sql_fb = _infer_sql_fallback(user_message, recent_history, auth_context=auth_context)
+            sql_fb = _infer_sql_fallback(
+                user_message, recent_history, auth_context=auth_context
+            )
             if sql_fb is not None:
                 fb_name, fb_args = sql_fb
                 print(f"[Step {step + 1}] Fallback Tool Call -> {fb_name}({fb_args})")
                 raw_result = execute_tool(fb_name, fb_args, auth_context=auth_context)
                 tools_called.append(fb_name)
+                context_chunks.append(raw_result)
                 sql_tables.extend(format_sql_tool_tables(fb_name, fb_args, raw_result))
                 used_tool = True
                 messages.append(
@@ -792,6 +1011,8 @@ def chatbot_with_meta(
                 tools_called.append("search_knowledge")
                 clean_result, sources = _split_sources(raw_result)
                 knowledge_sources.extend(sources)
+                if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
+                    context_chunks.append(clean_result)
                 used_tool = True
                 messages.append(
                     {
@@ -829,6 +1050,8 @@ def chatbot_with_meta(
             tools_called.append("search_knowledge")
             clean_result, sources = _split_sources(raw_result)
             knowledge_sources.extend(sources)
+            if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
+                context_chunks.append(clean_result)
             used_tool = True
             messages.append(
                 {
@@ -880,6 +1103,7 @@ def chatbot_with_meta(
                 )
 
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            tracer.set_outcome(route=_classify_route(tools_called), status="ok")
             logger.info(
                 "Chatbot response generated: hit_type=miss latency_ms=%.2f tools=%s cache_written=%s prompt_eval_counts=%s",
                 latency_ms,
@@ -937,9 +1161,12 @@ def chatbot_with_meta(
             if name == "search_knowledge":
                 clean_result, sources = _split_sources(raw_result)
                 knowledge_sources.extend(sources)
+                if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
+                    context_chunks.append(clean_result)
             else:
                 clean_result = raw_result
                 sql_tables.extend(format_sql_tool_tables(name, args, raw_result))
+                context_chunks.append(clean_result)
 
             messages.append(
                 {
@@ -966,6 +1193,8 @@ def chatbot_with_meta(
                 tools_called.append("search_knowledge")
                 clean_rag, sources = _split_sources(raw_rag)
                 knowledge_sources.extend(sources)
+                if sources or clean_rag.strip() != RAG_EMPTY_MESSAGE:
+                    context_chunks.append(clean_rag)
                 messages.append(
                     {
                         "role": "user",
@@ -978,6 +1207,7 @@ def chatbot_with_meta(
                     }
                 )
 
+    tracer.set_outcome(route=_classify_route(tools_called), status="error")
     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return (
         "Xin lỗi, tôi chưa thể hoàn thành yêu cầu.",
@@ -1028,7 +1258,9 @@ def _format_auth_status(auth_context: dict[str, Any] | None) -> str:
 
 if __name__ == "__main__":
     print("Sports Field Chatbot")
-    print("Lệnh: /login <MaKhach> | /owner <MaChuSan> | /admin | /logout | /whoami | /cache | clear | exit")
+    print(
+        "Lệnh: /login <MaKhach> | /owner <MaChuSan> | /admin | /logout | /whoami | /cache | clear | exit"
+    )
     chat_history: list[dict[str, Any]] = []
     current_auth: dict[str, Any] | None = None
 
@@ -1063,7 +1295,9 @@ if __name__ == "__main__":
         if lowered.startswith("/owner"):
             parts = user_message.split(maxsplit=1)
             if len(parts) < 2 or not parts[1].strip():
-                print("Hệ thống: Cú pháp đúng là `/owner <MaChuSan>` (vd: /owner MCS01).")
+                print(
+                    "Hệ thống: Cú pháp đúng là `/owner <MaChuSan>` (vd: /owner MCS01)."
+                )
                 continue
             oid = parts[1].strip().upper()
             current_auth = {"role": "chu_san", "ma_chu_san": oid}
