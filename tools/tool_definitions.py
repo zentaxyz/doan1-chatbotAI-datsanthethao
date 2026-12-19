@@ -232,10 +232,54 @@ GET_OWNER_INFO_TOOL = {
     },
 }
 
+TIM_SAN_GAN_NHAT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "tim_san_gan_nhat",
+        "description": (
+            "Tìm các sân thể thao đang mở GẦN VỊ TRÍ CỦA KHÁCH HÀNG ĐANG ĐĂNG NHẬP nhất "
+            "(tính khoảng cách thực tế theo tọa độ địa chỉ tài khoản, KHÔNG tự bịa tọa độ). "
+            "Hỗ trợ lọc theo dịch vụ (vd: 'tổ chức giải đấu', 'thuê giày'), loại sân (vd: 'bóng đá', 'cầu lông', 'pickleball'), "
+            "ngày và khung giờ trống. Nếu khách hỏi 'chơi cùng giờ' mà không nêu giờ cụ thể, bỏ trống gio_bat_dau/gio_ket_thuc "
+            "để hệ thống tự kiểm tra từ giờ hiện tại đến +1 giờ."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "dich_vu": {
+                    "type": "string",
+                    "description": "Tên dịch vụ cần có tại sân (vd: 'tổ chức giải đấu', 'thuê giày', 'thuê trọng tài').",
+                },
+                "loai_san": {
+                    "type": "string",
+                    "description": "Loại sân có dấu tiếng Việt (vd: 'bóng đá', 'cầu lông', 'pickleball', 'tennis').",
+                },
+                "ngay": {
+                    "type": "string",
+                    "description": "Ngày cần chơi (YYYY-MM-DD). Bỏ trống để mặc định hôm nay.",
+                },
+                "gio_bat_dau": {
+                    "type": "string",
+                    "description": "Giờ bắt đầu chơi (HH:MM). Bỏ trống để mặc định giờ hiện tại.",
+                },
+                "gio_ket_thuc": {
+                    "type": "string",
+                    "description": "Giờ kết thúc chơi (HH:MM). Bỏ trống để mặc định +1 giờ từ giờ bắt đầu.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Số sân gần nhất cần trả về (mặc định 5, tối đa 10).",
+                },
+            },
+        },
+    },
+}
+
 TOOLS = [
     SEARCH_KNOWLEDGE_TOOL,
     SEARCH_FIELDS_TOOL,
     GET_BOOKINGS_TOOL,
     SEARCH_CUSTOMER_TOOL,
     GET_OWNER_INFO_TOOL,
+    TIM_SAN_GAN_NHAT_TOOL,
 ]
