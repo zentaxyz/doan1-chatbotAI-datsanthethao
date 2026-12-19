@@ -58,6 +58,12 @@ _ABBREV_END_RE = re.compile(
     r"(?:^|[\s(])(?:v\.v|tp|ths|ts|pgs|gs|stt)\.$",
     re.IGNORECASE,
 )
+_TABLE_OPEN_RE = re.compile(r"<table\b[^>]*>", re.IGNORECASE)
+_TABLE_CLOSE_RE = re.compile(r"</table>", re.IGNORECASE)
+_HTML_TABLE_INLINE_RE = re.compile(r"(<table\b[^>]*>.*?</table>)", re.IGNORECASE)
+_HTML_TABLE_TAG_RE = re.compile(r"</?(?:table|thead|tbody|tfoot|tr|th|td)\b", re.IGNORECASE)
+_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.IGNORECASE | re.DOTALL)
+_TH_RE = re.compile(r"<th\b", re.IGNORECASE)
 
 
 # ----------------------------------------------------------------------
@@ -79,7 +85,7 @@ class Chunk:
 @dataclass
 class _Block:
     text: str
-    kind: str  # chapter | article | item | sub | para
+    kind: str  # chapter | article | item | sub | para | table
     page: int | None
     page_end: int | None
 
@@ -148,11 +154,15 @@ def strip_page_furniture(pages: list[dict]) -> list[dict]:
 
         for index, line in enumerate(lines):
             at_edge = index < EDGE_LINES or index > last_index - EDGE_LINES
-            is_furniture = at_edge and (
-                _is_page_number(line)
-                or (
-                    len(line) <= MAX_FURNITURE_LINE_LENGTH
-                    and _digits_to_hash(line) in repeated
+            is_furniture = (
+                at_edge
+                and not _HTML_TABLE_TAG_RE.search(line)
+                and (
+                    _is_page_number(line)
+                    or (
+                        len(line) <= MAX_FURNITURE_LINE_LENGTH
+                        and _digits_to_hash(line) in repeated
+                    )
                 )
             )
             if not is_furniture:
@@ -218,43 +228,101 @@ def _starts_new_paragraph(previous_text: str, line: str) -> bool:
     return line.isupper() and len(line) >= 6 and not previous_text.isupper()
 
 
+def _append_text_line(
+    blocks: list[_Block],
+    line: str,
+    page: int | None,
+    waiting_title: _Block | None,
+) -> _Block | None:
+    """Append a single non-table text line into ``blocks`` and return updated ``waiting_title``."""
+    previous = blocks[-1] if blocks else None
+
+    if waiting_title is not None:
+        block, waiting_title = waiting_title, None
+        if (
+            _classify(line, previous)[0] is None
+            and len(line) <= MAX_TITLE_LENGTH
+            and not line.endswith(TERMINAL_PUNCTUATION)
+        ):
+            block.text += " " + line
+            block.page_end = page
+            return None
+
+    kind, missing_title = _classify(line, previous)
+
+    if kind is not None:
+        block = _Block(line, kind, page, page)
+        blocks.append(block)
+        if kind in ("article", "chapter") and missing_title:
+            return block
+        return None
+
+    if (
+        previous is not None
+        and previous.kind in ("item", "sub", "para")
+        and not _starts_new_paragraph(previous.text, line)
+    ):
+        previous.text += " " + line
+        previous.page_end = page
+    else:
+        blocks.append(_Block(line, "para", page, page))
+    return None
+
+
 def _build_blocks(lines: list[tuple[str, int | None]]) -> list[_Block]:
-    """Nối các dòng bị ngắt giữa câu thành khối; khoản và điểm luôn mở khối mới."""
+    """Nối các dòng bị ngắt giữa câu thành khối; bảo toàn khối HTML ``<table>...</table>``."""
     blocks: list[_Block] = []
     waiting_title: _Block | None = None
+    table_buf: list[str] = []
+    table_start_page: int | None = None
+    last_page: int | None = None
 
     for line, page in lines:
-        previous = blocks[-1] if blocks else None
+        last_page = page
 
-        if waiting_title is not None:
-            block, waiting_title = waiting_title, None
-            if (
-                _classify(line, previous)[0] is None
-                and len(line) <= MAX_TITLE_LENGTH
-                and not line.endswith(TERMINAL_PUNCTUATION)
-            ):
-                block.text += " " + line
-                block.page_end = page
-                continue
-
-        kind, missing_title = _classify(line, previous)
-
-        if kind is not None:
-            block = _Block(line, kind, page, page)
-            blocks.append(block)
-            if kind in ("article", "chapter") and missing_title:
-                waiting_title = block
+        if table_buf:
+            m_close = _TABLE_CLOSE_RE.search(line)
+            if m_close:
+                head = line[: m_close.end()].strip()
+                tail = line[m_close.end() :].strip()
+                if head:
+                    table_buf.append(head)
+                blocks.append(_Block("\n".join(table_buf), "table", table_start_page, page))
+                table_buf = []
+                table_start_page = None
+                waiting_title = None
+                if tail:
+                    waiting_title = _append_text_line(blocks, tail, page, waiting_title)
+            else:
+                table_buf.append(line)
             continue
 
-        if (
-            previous is not None
-            and previous.kind in ("item", "sub", "para")
-            and not _starts_new_paragraph(previous.text, line)
-        ):
-            previous.text += " " + line
-            previous.page_end = page
-        else:
-            blocks.append(_Block(line, "para", page, page))
+        if _TABLE_OPEN_RE.search(line):
+            waiting_title = None
+            if _TABLE_CLOSE_RE.search(line):
+                parts = _HTML_TABLE_INLINE_RE.split(line)
+                for part in parts:
+                    piece = part.strip()
+                    if not piece:
+                        continue
+                    if _TABLE_OPEN_RE.match(piece) and _TABLE_CLOSE_RE.search(piece):
+                        blocks.append(_Block(piece, "table", page, page))
+                    else:
+                        waiting_title = _append_text_line(blocks, piece, page, waiting_title)
+            else:
+                m_open = _TABLE_OPEN_RE.search(line)
+                assert m_open is not None
+                prefix = line[: m_open.start()].strip()
+                if prefix:
+                    waiting_title = _append_text_line(blocks, prefix, page, waiting_title)
+                table_buf = [line[m_open.start() :].strip()]
+                table_start_page = page
+            continue
+
+        waiting_title = _append_text_line(blocks, line, page, waiting_title)
+
+    if table_buf:
+        blocks.append(_Block("\n".join(table_buf), "table", table_start_page, last_page))
 
     return blocks
 
@@ -336,6 +404,57 @@ def _split_long(text: str, limit: int) -> list[str]:
     return pieces
 
 
+def _split_html_table(table_html: str, limit: int) -> list[str]:
+    """Bảo toàn bảng HTML ``<table>...</table>``.
+
+    - Nếu cả bảng vừa trong ``limit`` thì giữ nguyên 1 khối duy nhất.
+    - Nếu bảng quá dài bắt buộc phải chia, chỉ cắt giữa các dòng ``<tr>...</tr>``
+      và lặp lại các dòng tiêu đề ``<tr><th>...</th></tr>`` ở đầu mỗi chunk.
+    """
+    if len(table_html) <= limit:
+        return [table_html]
+
+    m_open = _TABLE_OPEN_RE.search(table_html)
+    open_tag = m_open.group(0) if m_open else "<table>"
+    rows = [r.strip() for r in _TR_RE.findall(table_html) if r.strip()]
+    if len(rows) <= 1:
+        return [table_html]
+
+    header_rows: list[str] = []
+    idx = 0
+    while idx < len(rows) and _TH_RE.search(rows[idx]):
+        header_rows.append(rows[idx])
+        idx += 1
+
+    body_rows = rows[idx:]
+    if not body_rows:
+        return [table_html]
+
+    header_block = "\n".join(header_rows)
+
+    def _wrap(chunk_rows: list[str]) -> str:
+        parts = [open_tag]
+        if header_block:
+            parts.append(header_block)
+        parts.extend(chunk_rows)
+        parts.append("</table>")
+        return "\n".join(parts)
+
+    chunks: list[str] = []
+    current_rows: list[str] = []
+    for row in body_rows:
+        candidate = _wrap([*current_rows, row])
+        if current_rows and len(candidate) > limit:
+            chunks.append(_wrap(current_rows))
+            current_rows = [row]
+        else:
+            current_rows.append(row)
+
+    if current_rows:
+        chunks.append(_wrap(current_rows))
+    return chunks
+
+
 def _pack_section(section: _Section, max_chars: int) -> list[list[_Seg]]:
     heading = section.heading
     budget = max(max_chars - len(heading) - 1, MIN_BODY_CHARS)
@@ -344,6 +463,10 @@ def _pack_section(section: _Section, max_chars: int) -> list[list[_Seg]]:
     # Lưu cặp (segs, has_sub) để giữ lại dòng dẫn của Khoản khi unit quá dài phải tách chunk.
     units: list[tuple[list[_Seg], bool]] = []
     for block in section.blocks:
+        if block.kind == "table":
+            for piece in _split_html_table(block.text, budget):
+                units.append(([_Seg(piece, block.page, block.page_end)], False))
+            continue
         segs = [
             _Seg(piece, block.page, block.page_end)
             for piece in _split_long(block.text, budget)

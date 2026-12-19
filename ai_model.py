@@ -95,7 +95,8 @@ _RAG_POLICY_RE = re.compile(
     r"truy cập và sử dụng|quên mật khẩu|truy cập trái phép|đặt sân cố định|"
     r"lấy thông tin sân|tiện ích và thông tin|được xác nhận thành công|"
     r"nhận được tiền|thay đổi thông tin sân|cập nhật thông tin sân|cập nhật như thế nào|thông tin liên hệ|"
-    r"thanh toán toàn bộ|tiền thuê sân)",
+    r"thanh toán toàn bộ|tiền thuê sân|"
+    r"bảng lương|lương cơ bản|lương nhân viên|tổng thu nhập|phụ cấp|tài liệu nội bộ)",
     re.IGNORECASE,
 )
 
@@ -155,7 +156,7 @@ SYSTEM_PROMPT = """Bạn là trợ lý ảo của nền tảng đặt sân thể
    - TUYỆT ĐỐI KHÔNG tự thêm tham số phân quyền (`role`, `current_customer_id`); quyền truy cập do hệ thống tự kiểm soát.
    - TUYỆT ĐỐI KHÔNG nhắc tên hàm/tool kỹ thuật (`search_knowledge`, `search_fields`, `get_bookings`, `search_customer`, `get_owner_info`, `tim_san_gan_nhat`) hay tên tham số (`booking_id`, `action`) trong câu trả lời gửi người dùng.
    - Nếu SQL tool trả về `{"ok": false, "error": ...}` (chưa đăng nhập, không có quyền, không tìm thấy), thông báo lịch sự, ngắn gọn đúng theo `error`, không suy đoán và không tìm cách xem dữ liệu của người khác.
-   - Với kết quả từ `search_knowledge`: KHÔNG ghi số Điều/Khoản hay "Theo Điều...", KHÔNG tự viết tên file hay mục "Nguồn:" (hệ thống tự gắn nguồn). Nếu không có thông tin, trả lời: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống."
+   - Với kết quả từ `search_knowledge`: KHÔNG ghi số Điều/Khoản hay "Theo Điều...", KHÔNG tự viết tên file hay mục "Nguồn:" (hệ thống tự gắn nguồn). Lưu ý văn bản trích xuất từ ảnh/PDF scan (OCR) có thể có lỗi dấu tiếng Việt nhẹ ở vài ký tự, hãy dựa vào ngữ cảnh để hiểu đúng và trả lời chính xác số liệu. Nếu không có thông tin, trả lời: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống."
    - Chỉ trả lời trực tiếp không gọi tool khi người dùng chào hỏi/cảm ơn thông thường. Nếu câu hỏi hoàn toàn ngoài phạm vi đặt sân (vd giá xăng, chứng khoán, nấu ăn...), từ chối lịch sự là hệ thống chỉ hỗ trợ thông tin về ALObooking.com."""
 
 
@@ -435,10 +436,12 @@ def _infer_sql_fallback(
 
 
 def _get_cache_scope(auth_context: dict[str, Any] | None) -> str | None:
-    """Isolate cache per owner account so one ChuSan never receives another actor's cache."""
+    """Isolate cache for admin (private RAG) and per owner account so private data never leaks."""
     if not isinstance(auth_context, dict):
         return None
     role = str(auth_context.get("role") or "").strip().lower()
+    if role == "admin":
+        return "admin"
     if role in {"chu_san", "owner"}:
         oid = str(auth_context.get("ma_chu_san") or auth_context.get("owner_id") or "").strip().upper()
         return f"chu_san:{oid}" if oid else "chu_san"
@@ -1025,7 +1028,7 @@ def _format_auth_status(auth_context: dict[str, Any] | None) -> str:
 
 if __name__ == "__main__":
     print("Sports Field Chatbot")
-    print("Lệnh: /login <MaKhach> | /staff | /logout | /whoami | /cache | clear | exit")
+    print("Lệnh: /login <MaKhach> | /owner <MaChuSan> | /admin | /logout | /whoami | /cache | clear | exit")
     chat_history: list[dict[str, Any]] = []
     current_auth: dict[str, Any] | None = None
 
@@ -1052,10 +1055,20 @@ if __name__ == "__main__":
             chat_history.clear()
             print("Hệ thống: Đã đăng xuất và làm mới hội thoại.")
             continue
-        if lowered == "/staff":
-            current_auth = {"role": "staff"}
+        if lowered == "/admin":
+            current_auth = {"role": "admin"}
             chat_history.clear()
-            print("Hệ thống: Đã chuyển sang quyền nhân viên (role=staff).")
+            print("Hệ thống: Đã chuyển sang quyền quản trị (role=admin).")
+            continue
+        if lowered.startswith("/owner"):
+            parts = user_message.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                print("Hệ thống: Cú pháp đúng là `/owner <MaChuSan>` (vd: /owner MCS01).")
+                continue
+            oid = parts[1].strip().upper()
+            current_auth = {"role": "chu_san", "ma_chu_san": oid}
+            chat_history.clear()
+            print(f"Hệ thống: Đã đăng nhập chủ sân {oid}.")
             continue
         if lowered.startswith("/login"):
             parts = user_message.split(maxsplit=1)

@@ -115,7 +115,7 @@ GET_BOOKINGS_TOOL = {
                 },
                 "customer_id": {
                     "type": "string",
-                    "description": "Mã khách hàng (vd KH001). Khách hàng đăng nhập bỏ trống; staff/admin bỏ trống để xem toàn hệ thống.",
+                    "description": "Mã khách hàng (vd KH001). Khách hàng đăng nhập bỏ trống; admin bỏ trống để xem toàn hệ thống.",
                 },
                 "booking_id": {
                     "type": "string",

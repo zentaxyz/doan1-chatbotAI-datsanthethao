@@ -15,6 +15,7 @@ from llama_index.core.schema import MetadataMode
 from llama_index.core.vector_stores.types import VectorStoreQuery
 
 from .config import (
+    ADMIN_AUDIENCE,
     AUDIENCE_FALLBACK_SCORE,
     DEFAULT_AUDIENCE,
     DEFAULT_MIN_SCORE,
@@ -24,7 +25,7 @@ from .config import (
     RERANK_CANDIDATE_CAP,
     RetrievedChunk,
 )
-from .loaders import _nfc
+from .loaders import _nfc, is_private_source_path
 from .models import (
     E5Embedder,
     JinaReranker,
@@ -396,12 +397,23 @@ def _select_and_expand(
     return results
 
 
+def _is_private_meta(meta: dict[str, Any] | None) -> bool:
+    if not meta:
+        return False
+    return (
+        str(meta.get("audience") or "").strip().lower() == ADMIN_AUDIENCE
+        or bool(meta.get("is_private"))
+        or is_private_source_path(str(meta.get("source_path") or ""))
+    )
+
+
 def search_knowledge(
     query: str,
     top_k: int = 5,
     *,
     where: dict[str, Any] | None = None,
     audience: str | None = None,
+    allow_private: bool = False,
     hybrid: bool = False,
     expand: bool = True,
     min_score: float | None = DEFAULT_MIN_SCORE,
@@ -412,11 +424,17 @@ def search_knowledge(
     embedder: E5Embedder | None = None,
     reranker: JinaReranker | None = None,
 ) -> list[RetrievedChunk]:
-    """Retrieve the ``top_k`` most relevant chunks/articles (LlamaIndex + bm25s + ONNX Jina Reranker)."""
+    """Retrieve the ``top_k`` most relevant chunks/articles (LlamaIndex + bm25s + ONNX Jina Reranker).
+
+    Private documents inside ``private_company_knowledge/`` (``audience='admin'``)
+    are strictly hidden unless ``allow_private=True`` is explicitly passed by the backend.
+    """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
     if top_k < 1:
         raise ValueError("top_k must be >= 1")
+    if not allow_private and audience == ADMIN_AUDIENCE:
+        return []
 
     col = _resolve_collection(collection)
     total = col.count()
@@ -436,12 +454,14 @@ def search_knowledge(
             top_k=top_k,
             total=total,
             space=space,
-            effective_where=_merge_where(where, aud),
+            effective_where=_merge_where(where, aud, allow_private=allow_private),
             hybrid=hybrid,
             expand=expand,
             use_reranker=use_reranker,
             active_embedder=active_embedder,
         )
+        if not allow_private:
+            raw_hits = [hit for hit in raw_hits if not _is_private_meta(hit[2])]
         return _select_and_expand(
             col,
             total,

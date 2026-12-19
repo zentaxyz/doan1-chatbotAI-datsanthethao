@@ -38,8 +38,8 @@ logger = logging.getLogger(__name__)
 FRONTEND_DIR = BASE_DIR / "frontend"
 FRONTEND_PATH = FRONTEND_DIR / "index.html"
 
-_ALLOWED_ROLES = frozenset({"guest", "customer", "chu_san", "staff", "admin"})
-_PRIVILEGED_ROLES = frozenset({"staff", "admin"})
+_ALLOWED_ROLES = frozenset({"guest", "customer", "chu_san", "admin"})
+_PRIVILEGED_ROLES = frozenset({"admin"})
 _CUSTOMER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _HIT_TYPE_LABELS = {
     "exact": "L1",
@@ -137,7 +137,7 @@ def _resolve_auth_context(
     if role not in _ALLOWED_ROLES:
         raise HTTPException(
             status_code=400,
-            detail="Vai trò trong auth_context không hợp lệ (chỉ hỗ trợ guest, customer, staff, admin).",
+            detail="Vai trò trong auth_context không hợp lệ (chỉ hỗ trợ guest, customer, chu_san, admin).",
         )
 
     if role == "guest":
@@ -163,7 +163,7 @@ def _resolve_auth_context(
             )
         return {"role": "chu_san", "ma_chu_san": raw_oid}
 
-    # Privileged roles (admin / staff) MUST be backed by a valid server-side Admin session
+    # Privileged role (admin) MUST be backed by a valid server-side Admin session
     if admin_session is None:
         raise HTTPException(
             status_code=401,

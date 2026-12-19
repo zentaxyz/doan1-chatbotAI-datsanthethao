@@ -523,3 +523,142 @@ def test_default_collection_is_chroma_client_singleton():
 
     assert kn._default_collection() is chroma_client.collection
     assert chroma_client.collection.name == "quanlydatsan_knowledge"
+
+
+# --------------------------------------------------------------------------- #
+# 6. HTML Table Preservation (LiteParse) & OCR Hash Cache
+# --------------------------------------------------------------------------- #
+def test_chunker_preserves_html_table_intact_and_repeats_header_when_split():
+    short_table = (
+        "BẢNG GIÁ SÂN\n"
+        "<table>\n"
+        "<tr><th>Khung giờ</th><th>Giá sân 7</th></tr>\n"
+        "<tr><td>06:00 - 17:00</td><td>250.000</td></tr>\n"
+        "<tr><td>17:00 - 22:00</td><td>400.000</td></tr>\n"
+        "</table>"
+    )
+    chunks = ck.chunk_pages([{"page": 1, "text": short_table}], max_chars=900)
+    assert len(chunks) == 1
+    assert "<table>" in chunks[0].text and "</table>" in chunks[0].text
+    assert chunks[0].text.count("<table>") == chunks[0].text.count("</table>")
+
+    # Oversized table MUST split ONLY between <tr> rows and preserve <tr><th>...</th></tr> in every chunk
+    header = "<tr><th>STT</th><th>Họ tên</th><th>Bộ phận</th><th>Tổng lương</th></tr>"
+    body_rows = [
+        f"<tr><td>{i}</td><td>Nhân viên số {i:02d} Nguyễn Văn An</td><td>Kỹ thuật vận hành sân</td><td>{10 + i}.500.000 đ</td></tr>"
+        for i in range(1, 12)
+    ]
+    long_table = "<table>\n" + header + "\n" + "\n".join(body_rows) + "\n</table>"
+    split_chunks = ck.chunk_pages([{"page": 1, "text": long_table}], max_chars=450)
+    assert len(split_chunks) >= 2
+    for ch in split_chunks:
+        assert ch.text.startswith("<table>")
+        assert ch.text.endswith("</table>")
+        assert header in ch.text, "Header row <tr><th>...</th></tr> must be preserved on every chunk"
+        assert ch.text.count("<tr") == ch.text.count("</tr>")
+
+
+def test_ocr_hash_cache_avoids_reparsing_unchanged_image(tmp_path: Path, monkeypatch):
+    from functions.knowledge import loaders
+
+    img_file = tmp_path / "bang_luong.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-payload-v1")
+    cache_dir = tmp_path / ".ocr_cache"
+
+    calls = {"count": 0}
+
+    class FakeResult:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class FakeParser:
+        def parse(self, path: Path) -> FakeResult:
+            assert isinstance(path, Path)
+            calls["count"] += 1
+            return FakeResult(
+                "<table>\n<tr><th>Tên</th><th>Lương</th></tr>\n<tr><td>An</td><td>15.000.000</td></tr>\n</table>"
+            )
+
+    monkeypatch.setattr(loaders, "get_ocr_parser", lambda: FakeParser())
+
+    text1, hit1 = loaders._parse_with_ocr_cache(img_file, cache_dir=cache_dir)
+    assert hit1 is False
+    assert calls["count"] == 1
+    assert "15.000.000" in text1
+
+    # Second call with unchanged file must hit .ocr_cache without calling parser.parse again
+    text2, hit2 = loaders._parse_with_ocr_cache(img_file, cache_dir=cache_dir)
+    assert hit2 is True
+    assert calls["count"] == 1
+    assert text2 == text1
+
+    # Modifying the image changes its SHA-256 hash and triggers fresh OCR
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-payload-v2")
+    _, hit3 = loaders._parse_with_ocr_cache(img_file, cache_dir=cache_dir)
+    assert hit3 is False
+    assert calls["count"] == 2
+
+
+def test_private_company_knowledge_is_strictly_admin_only(
+    tmp_path: Path, collection, embedder, reranker
+):
+    import ai_model
+
+    kdir = tmp_path / "knowledge"
+    priv_dir = kdir / kn.PRIVATE_KNOWLEDGE_DIR_NAME
+    priv_dir.mkdir(parents=True)
+    (kdir / "public.md").write_text(MD_TEXT, encoding="utf-8")
+    (priv_dir / "luong_noi_bo.md").write_text(
+        "# Bảng lương nội bộ\n\n"
+        "<table>\n"
+        "<tr><th>Họ tên</th><th>Chức vụ</th><th>Tổng thu nhập</th></tr>\n"
+        "<tr><td>Lê Hoàng Phúc</td><td>Trưởng phòng</td><td>17.500.000</td></tr>\n"
+        "</table>\n",
+        encoding="utf-8",
+    )
+
+    report = kn.sync_knowledge(kdir, collection=collection, embedder=embedder)
+    assert "private_company_knowledge/luong_noi_bo.md" in report.added
+
+    # Non-admin (default allow_private=False) MUST NEVER see private docs in vector OR hybrid search
+    for hybrid_flag in (False, True):
+        hits_default = kn.search_knowledge(
+            "tổng thu nhập Lê Hoàng Phúc bảng lương nội bộ",
+            top_k=5,
+            hybrid=hybrid_flag,
+            collection=collection,
+            embedder=embedder,
+            reranker=reranker,
+        )
+        assert all(not kn.is_private_source_path(h["source_path"]) for h in hits_default)
+        assert all("17.500.000" not in h["content"] for h in hits_default)
+
+        # Even explicitly passing audience="admin" without allow_private=True is denied
+        hits_spoofed = kn.search_knowledge(
+            "tổng thu nhập Lê Hoàng Phúc",
+            top_k=5,
+            audience="admin",
+            allow_private=False,
+            hybrid=hybrid_flag,
+            collection=collection,
+            embedder=embedder,
+            reranker=reranker,
+        )
+        assert hits_spoofed == []
+
+    # Admin (allow_private=True) CAN retrieve private docs cleanly
+    hits_admin = kn.search_knowledge(
+        "tổng thu nhập Lê Hoàng Phúc bảng lương nội bộ",
+        top_k=3,
+        allow_private=True,
+        hybrid=True,
+        collection=collection,
+        embedder=embedder,
+        reranker=reranker,
+    )
+    assert any(h["audience"] == "admin" and "17.500.000" in h["content"] for h in hits_admin)
+
+    # Cache scope isolates admin from public/customer
+    assert ai_model._get_cache_scope({"role": "admin"}) == "admin"
+    assert ai_model._get_cache_scope(None) is None
+    assert ai_model._get_cache_scope({"role": "customer", "customer_id": "KH001"}) is None

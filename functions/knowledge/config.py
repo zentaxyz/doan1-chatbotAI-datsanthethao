@@ -15,6 +15,9 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 KNOWLEDGE_DIR = PROJECT_ROOT / "knowledge"
 ONNX_CACHE_DIR = PROJECT_ROOT / "models" / "onnx"
+OCR_CACHE_DIR = PROJECT_ROOT / ".ocr_cache"
+OCR_BACKEND = "ocria-nano"
+OCR_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 MODEL_ID = "intfloat/multilingual-e5-small"
 E5_ONNX_MODEL_ID = "intfloat/multilingual-e5-small-int8"
@@ -60,12 +63,15 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".txt": "txt",
     ".md": "md",
     ".markdown": "md",
+    **{ext: "image" for ext in sorted(OCR_EXTENSIONS)},
 }
 AUDIENCE_RULES: tuple[tuple[str, str], ...] = (
     ("CHỦ SÂN", "chu_san"),
     ("KHÁCH HÀNG", "khach_hang"),
 )
 DEFAULT_AUDIENCE = "chung"
+ADMIN_AUDIENCE = "admin"
+PRIVATE_KNOWLEDGE_DIR_NAME = "private_company_knowledge"
 PIPELINE_VERSION = "4-onnx-e5-jina-rerank"
 _EMBED_INCLUDED_KEYS: frozenset[str] = frozenset({"doc_title", "chapter", "article"})
 

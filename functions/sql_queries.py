@@ -715,7 +715,7 @@ def get_system_bookings(
     limit: int = DEFAULT_LIMIT,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve system-wide bookings for staff/admin (e.g., pending approvals ``TT01``)."""
+    """Retrieve system-wide bookings for admin (e.g., pending approvals ``TT01``)."""
     safe_limit = _clamp_limit(limit)
     st = _normalize_status(status)
     d_from = _clean_text(date_from)
@@ -757,7 +757,7 @@ def get_system_booking_statistics(
     date_to: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Retrieve system-wide booking & revenue summary for staff/admin."""
+    """Retrieve system-wide booking & revenue summary for admin."""
     d_from = _clean_text(date_from)
     d_to = _clean_text(date_to)
 

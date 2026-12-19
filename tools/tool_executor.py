@@ -39,8 +39,8 @@ MAX_TOP_K = 10
 VALID_AUDIENCES = {"khach_hang", "chu_san", "chung"}
 SOURCES_DELIMITER = "\n\n__SOURCES__\n"
 
-VALID_ROLES = {"customer", "chu_san", "staff", "admin"}
-PRIVILEGED_ROLES = {"staff", "admin"}
+VALID_ROLES = {"customer", "chu_san", "admin"}
+PRIVILEGED_ROLES = {"admin"}
 VALID_BOOKING_ACTIONS = {"history", "detail", "stats", "availability"}
 VALID_FIELD_MODES = {"fields", "field_types", "passes", "events"}
 VALID_OWNER_ACTIONS = {"profile", "fields", "bookings", "detail", "stats"}
@@ -200,19 +200,26 @@ def _handle_search_knowledge(
     query: str,
     top_k: int = DEFAULT_TOP_K,
     audience: str | None = None,
+    *,
+    auth_context: dict[str, Any] | None = None,
 ) -> str:
     clean_query = str(query or "").strip()
     if not clean_query:
         return "Thiếu từ khóa tra cứu (query)."
 
+    auth = _extract_auth(auth_context)
+    is_admin = auth is not None and auth[0] == "admin"
+
     # Chuẩn hóa top_k phòng trường hợp LLM truyền chuỗi "5" hoặc số quá lớn
     safe_top_k = max(1, min(int(top_k), MAX_TOP_K))
-    safe_audience = audience if audience in VALID_AUDIENCES else None
+    allowed_audiences = (VALID_AUDIENCES | {"admin"}) if is_admin else VALID_AUDIENCES
+    safe_audience = audience if audience in allowed_audiences else None
 
     results = search_knowledge(
         query=clean_query,
         top_k=safe_top_k,
         audience=safe_audience,
+        allow_private=is_admin,
         hybrid=True,
         expand=True,
     )
@@ -419,7 +426,7 @@ def _handle_get_bookings(
                 db_path=db_path,
             )
             return _json_ok(rows, len(rows))
-        # staff / admin system-wide history
+        # admin system-wide history
         rows = get_system_bookings(
             status=status,
             date_from=date_from,
@@ -447,7 +454,7 @@ def _handle_get_bookings(
         if stats is None:
             return _json_error("Không tìm thấy thông tin thống kê cho khách hàng này.")
         return _json_ok(stats, 1)
-    # staff / admin system-wide statistics
+    # admin system-wide statistics
     sys_stats = get_system_booking_statistics(date_from=date_from, date_to=date_to, db_path=db_path)
     return _json_ok(sys_stats, 1)
 
@@ -709,8 +716,11 @@ def execute_tool(
                 return "Lỗi tham số khi gọi 'search_knowledge': JSON không hợp lệ."
         if not isinstance(args, dict):
             return "Lỗi tham số khi gọi 'search_knowledge': tham số phải là object."
+        safe_args = {
+            k: v for k, v in args.items() if k not in {"auth_context", "allow_private"}
+        }
         try:
-            return str(_handle_search_knowledge(**args))
+            return str(_handle_search_knowledge(**safe_args, auth_context=auth_context))
         except (TypeError, ValueError) as exc:
             logger.warning("LLM truyền sai tham số cho %s(%s): %s", name, args, exc)
             return f"Lỗi tham số khi gọi '{name}': {exc}"

@@ -106,4 +106,5 @@ skills-lock.json
 *.db-shm
 .pytest_cache/
 .ruff_cache/
+.ocr_cache/
 server_stat.md

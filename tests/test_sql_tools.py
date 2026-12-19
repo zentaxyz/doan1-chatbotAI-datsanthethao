@@ -471,14 +471,13 @@ def test_search_fields_with_rules_and_events(tmp_db: Path):
 
 
 # --------------------------------------------------------------------------- #
-# 3. search_customer (staff/admin & customer self-lookup)
+# 3. search_customer (admin & customer self-lookup)
 # --------------------------------------------------------------------------- #
-def test_search_customer_staff_and_admin(tmp_db: Path):
-    staff = {"role": "staff"}
+def test_search_customer_admin(tmp_db: Path):
     admin = {"role": "admin"}
 
     by_id = _call(
-        "search_customer", {"customer_id": "KH001"}, auth=staff, db_path=tmp_db
+        "search_customer", {"customer_id": "KH001"}, auth=admin, db_path=tmp_db
     )
     assert by_id["ok"] is True and by_id["count"] == 1
     assert by_id["data"][0]["TenKhach"] == "Nguyễn Văn An"
@@ -489,10 +488,10 @@ def test_search_customer_staff_and_admin(tmp_db: Path):
     )
     assert by_phone["ok"] is True and by_phone["data"][0]["MaKhach"] == "KH002"
 
-    by_kw = _call("search_customer", {"keyword": "đống đa"}, auth=staff, db_path=tmp_db)
+    by_kw = _call("search_customer", {"keyword": "đống đa"}, auth=admin, db_path=tmp_db)
     assert by_kw["ok"] is True and by_kw["data"][0]["MaKhach"] == "KH001"
 
-    empty = _call("search_customer", {}, auth=staff, db_path=tmp_db)
+    empty = _call("search_customer", {}, auth=admin, db_path=tmp_db)
     assert empty["ok"] is False
 
 
@@ -561,9 +560,9 @@ def test_get_bookings_history_detail_stats(tmp_db: Path):
 
 
 def test_non_existent_customer_and_booking(tmp_db: Path):
-    staff = {"role": "staff"}
+    admin = {"role": "admin"}
     assert _call(
-        "search_customer", {"customer_id": "KH999"}, auth=staff, db_path=tmp_db
+        "search_customer", {"customer_id": "KH999"}, auth=admin, db_path=tmp_db
     ) == {
         "ok": True,
         "data": [],
@@ -573,7 +572,7 @@ def test_non_existent_customer_and_booking(tmp_db: Path):
         _call(
             "get_bookings",
             {"action": "stats", "customer_id": "KH999"},
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -582,7 +581,7 @@ def test_non_existent_customer_and_booking(tmp_db: Path):
         _call(
             "get_bookings",
             {"action": "detail", "booking_id": "PD999"},
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -622,6 +621,16 @@ def test_rbac_denies_missing_auth_context(tmp_db: Path):
             "get_bookings",
             {"action": "stats"},
             auth={"role": "customer"},
+            db_path=tmp_db,
+        )["ok"]
+        is False
+    )
+    # Removed 'staff' role must be strictly rejected
+    assert (
+        _call(
+            "get_bookings",
+            {"action": "stats"},
+            auth={"role": "staff"},
             db_path=tmp_db,
         )["ok"]
         is False
@@ -998,20 +1007,20 @@ def test_llm_input_coercion_and_limit_clamping(tmp_db: Path):
 
 
 def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
-    staff = {"role": "staff"}
+    admin = {"role": "admin"}
 
     # Unknown tool
-    assert _call("drop_database", {}, auth=staff, db_path=tmp_db)["ok"] is False
+    assert _call("drop_database", {}, auth=admin, db_path=tmp_db)["ok"] is False
     # Invalid action / bad date / inverted date range / bad bool
     assert (
-        _call("get_bookings", {"action": "delete"}, auth=staff, db_path=tmp_db)["ok"]
+        _call("get_bookings", {"action": "delete"}, auth=admin, db_path=tmp_db)["ok"]
         is False
     )
     assert (
         _call(
             "get_bookings",
             {"action": "history", "customer_id": "KH001", "date_from": "2026-02-30"},
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -1025,7 +1034,7 @@ def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
                 "date_from": "2026-10-30",
                 "date_to": "2026-10-01",
             },
-            auth=staff,
+            auth=admin,
             db_path=tmp_db,
         )["ok"]
         is False
@@ -1053,7 +1062,7 @@ def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
     sqli2 = _call(
         "search_customer",
         {"customer_id": "KH001' UNION SELECT * FROM ChuSan --"},
-        auth=staff,
+        auth=admin,
         db_path=tmp_db,
     )
     assert sqli2 == {"ok": True, "data": [], "count": 0}
@@ -1071,7 +1080,7 @@ def test_validation_unknown_tool_bad_args_and_sql_injection(tmp_db: Path):
 
 
 # --------------------------------------------------------------------------- #
-# 8. New Queries: field_types, passes, upcoming events (5-7d), availability, staff stats
+# 8. New Queries: field_types, passes, upcoming events (5-7d), availability, admin stats
 # --------------------------------------------------------------------------- #
 def test_no_duplicate_indexes_after_init(tmp_db: Path):
     with database.ai_readonly_connection(tmp_db) as conn:
@@ -1180,23 +1189,23 @@ def test_field_availability_public_zero_pii_and_excludes_cancelled(tmp_db: Path)
     assert res_cancelled["data"]["KhungGioDaDat"] == []
 
 
-def test_staff_system_wide_bookings_and_customer_isolation(tmp_db: Path):
-    staff = {"role": "staff"}
+def test_admin_system_wide_bookings_and_customer_isolation(tmp_db: Path):
+    admin = {"role": "admin"}
     cust = {"role": "customer", "customer_id": "KH001"}
 
-    # Staff can query all pending TT01 bookings across the whole system
+    # Admin can query all pending TT01 bookings across the whole system
     pending = _call(
         "get_bookings",
         {"action": "history", "status": "TT01"},
-        auth=staff,
+        auth=admin,
         db_path=tmp_db,
     )
     assert (
         pending["ok"] is True and pending["count"] == 2
     )  # PD004 (KH001) + PD002 (KH002)
 
-    # Staff can query system-wide stats without customer_id
-    sys_stats = _call("get_bookings", {"action": "stats"}, auth=staff, db_path=tmp_db)
+    # Admin can query system-wide stats without customer_id
+    sys_stats = _call("get_bookings", {"action": "stats"}, auth=admin, db_path=tmp_db)
     assert sys_stats["ok"] is True and sys_stats["data"]["TongSoPhieu"] == 4
 
     # Customer omitting customer_id ONLY sees their own stats (3 bookings, NOT 4)

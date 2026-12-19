@@ -157,6 +157,15 @@ def test_chat_validation_errors(monkeypatch):
         )
         assert res_bad_role.status_code == 400
 
+        res_removed_staff = client.post(
+            "/api/chat",
+            json={
+                "messages": [{"role": "user", "content": "xin chào"}],
+                "auth_context": {"role": "staff"},
+            },
+        )
+        assert res_removed_staff.status_code == 400
+
         res_no_cid = client.post(
             "/api/chat",
             json={
