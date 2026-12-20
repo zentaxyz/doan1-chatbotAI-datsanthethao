@@ -16,7 +16,7 @@ SEARCH_KNOWLEDGE_TOOL = {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Câu hỏi tra cứu độc lập, đầy đủ ngữ cảnh.",
+                    "description": "Câu hỏi tra cứu độc lập bằng tiếng Việt CÓ DẤU đầy đủ, ngắn gọn.",
                 },
                 "audience": {
                     "type": "string",
@@ -71,7 +71,7 @@ SEARCH_FIELDS_TOOL = {
                 },
                 "days_ahead": {
                     "type": "integer",
-                    "description": "Số ngày tới cho mode='events' (mặc định 7).",
+                    "description": "Số ngày tới cho mode='events' (mặc định 7, tối đa 31).",
                 },
                 "limit": {
                     "type": "integer",

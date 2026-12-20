@@ -248,6 +248,10 @@ def _handle_search_knowledge(
     safe_top_k = max(1, min(int(top_k), MAX_TOP_K))
     allowed_audiences = (VALID_AUDIENCES | {"admin"}) if is_admin else VALID_AUDIENCES
     safe_audience = audience if audience in allowed_audiences else None
+    # Keep public owner policy lookup working for guests (auth is None),
+    # while preventing a logged-in customer from being misrouted to owner-only chunks (e.g. G1-Q3).
+    if auth is not None and auth[0] == "customer" and safe_audience == "chu_san":
+        safe_audience = "khach_hang"
 
     results = search_knowledge(
         query=clean_query,
@@ -333,8 +337,10 @@ def _handle_search_fields(
             max_value=MAX_UPCOMING_DAYS,
             clamp=True,
         )
+        ev_field_type = _clean_str(args.get("field_type"), field_name="field_type")
         events = get_upcoming_events(
             field_keyword=keyword,
+            field_type=ev_field_type,
             days_ahead=days_ahead or DEFAULT_UPCOMING_DAYS,
             limit=limit or DEFAULT_LIMIT,
             db_path=db_path,
@@ -361,6 +367,22 @@ def _handle_search_fields(
         limit=limit or DEFAULT_LIMIT,
         db_path=db_path,
     )
+    total_matching = len(rows)
+    for item in rows:
+        tm = item.pop("_TotalMatching", None)
+        if isinstance(tm, int) and tm > total_matching:
+            total_matching = tm
+    if total_matching > len(rows):
+        return json.dumps(
+            {
+                "ok": True,
+                "count": len(rows),
+                "total_matching": total_matching,
+                "data": rows,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     return _json_ok(rows, len(rows))
 
 

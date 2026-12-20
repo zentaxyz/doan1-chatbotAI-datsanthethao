@@ -25,10 +25,14 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from ai_model import (
     MAX_HISTORY_TURNS,
+    MODEL as OLLAMA_MODEL,
+    OLLAMA_KEEP_ALIVE,
+    OLLAMA_NUM_CTX,
     _append_sources,
     _get_cache_scope,
     _is_cache_eligible_query,
     bind_overflow_history,
+    bind_prechecked_cache_miss,
     chatbot_with_meta,
 )
 from backend.logs_dashboard import router as logs_router
@@ -280,6 +284,22 @@ def _warmup_runtime() -> None:
     except Exception as exc:
         logger.warning("Cache warm-up warning: %s", exc)
         print(f"[WARMUP] Cache initialization warning: {exc}", flush=True)
+
+    try:
+        ollama.chat(
+            model=OLLAMA_MODEL,
+            messages=[{"role": "user", "content": "ok"}],
+            options={"num_ctx": OLLAMA_NUM_CTX, "num_predict": 1},
+            keep_alive=OLLAMA_KEEP_ALIVE,
+            think=False,
+        )
+        print(
+            f"[WARMUP] Ollama pre-loaded: {OLLAMA_MODEL} (num_ctx={OLLAMA_NUM_CTX}, keep_alive={OLLAMA_KEEP_ALIVE}).",
+            flush=True,
+        )
+    except Exception as exc:
+        logger.warning("Ollama pre-load skipped: %s", exc)
+        print(f"[WARMUP] Ollama pre-load skipped: {exc}", flush=True)
 
 
 def _shutdown_runtime() -> None:
@@ -721,6 +741,7 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
     tracer = RequestTracer(auth_context=effective_auth, user_query=user_message)
 
     # Fast-path Warm Cache check (bypasses Cold LLM Semaphore(4) for high RPS)
+    prechecked_miss: Any = None
     if chatbot_with_meta is _REAL_CHATBOT_WITH_META and _is_cache_eligible_query(
         user_message, history
     ):
@@ -754,6 +775,7 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
                 )
                 tracer.flush()
                 return ChatResponse(reply=reply, tables=[])
+            prechecked_miss = lookup
 
     # Cold LLM Path: enforce asyncio.Semaphore(4) to prevent >40s queue pile-ups
     cold_sem = _get_cold_llm_semaphore()
@@ -768,7 +790,11 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
         )
 
     try:
-        with bind_tracer(tracer), bind_overflow_history(overflow_history):
+        with (
+            bind_tracer(tracer),
+            bind_overflow_history(overflow_history),
+            bind_prechecked_cache_miss(prechecked_miss),
+        ):
             reply, meta = await asyncio.to_thread(
                 chatbot_with_meta,
                 user_message,
