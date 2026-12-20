@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -17,7 +18,7 @@ import ollama
 
 from cache import HybridResponseCache, get_cache_stats, get_hybrid_cache
 from functions.table_formatter import format_sql_tool_tables
-from tools.tool_definitions import TOOLS, get_tools_for_route
+from tools.tool_definitions import get_tools_for_route
 from tools.tool_executor import RAG_EMPTY_MESSAGE, SOURCES_DELIMITER, execute_tool
 from utils.telemetry import RequestTracer, bind_tracer, get_current_tracer
 
@@ -36,9 +37,9 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
 
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct").strip() or "qwen3:4b-instruct"
 OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192, min_value=1024)
-OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "15m").strip() or "15m"
-OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 400, min_value=64)
-OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 480, min_value=128)
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "60m").strip() or "60m"
+OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 560, min_value=64)
+OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 640, min_value=128)
 MAX_HISTORY_TURNS = _env_int("MAX_HISTORY_TURNS", 6, min_value=1)
 
 CACHEABLE_TOOLS: frozenset[str] = frozenset({"search_knowledge"})
@@ -95,6 +96,7 @@ _RAG_POLICY_RE = re.compile(
     r"thông tin cá nhân|bảo vệ|sở hữu trí tuệ|nghiêm cấm|vai trò|trung gian|trùng lịch|"
     r"định kỳ|bảo lưu|chuyển buổi|đánh giá|tài khoản|tranh chấp|chờ xác nhận|niêm yết|"
     r"thanh toán trực tiếp|khóa khung giờ|chủ sân có được|chủ sân có thể|"
+    r"mưa phùn|mưa nhẹ|ngại ướt|hoàn 100%|đánh thêm quá giờ|bảo trì|quá giờ|"
     r"alobooking|cung cấp những dịch vụ|quản lý sân|chịu trách nhiệm|chất lượng dịch vụ|"
     r"trí tuệ nhân tạo|\bai\b|chatbot|công cụ tự động|cookie|local storage|"
     r"gặp lỗi|gián đoạn|tạm ngừng|chuyển khoản|xác minh|giấy tờ|xét duyệt|"
@@ -111,11 +113,11 @@ _RAG_POLICY_RE = re.compile(
 
 # High-precision policy triggers used for compound RAG+SQL safety net (never fires on pure SQL)
 _MIXED_RAG_POLICY_RE = re.compile(
-    r"(?:chính sách|quy định|hoàn tiền|hoàn lại tiền|hủy đơn|hủy đặt|hủy lịch|hủy sân|"
-    r"đổi lịch|đổi ngày|đổi giờ|đặt cọc|đến muộn|thời tiết|mưa lớn|giông bão|khiếu nại|"
-    r"đối soát|hoa hồng|phí dịch vụ|phí đăng ký|thu phí|bảo mật|dữ liệu cá nhân|"
+    r"(?:chính sách|quy định|hoàn tiền|hoàn lại tiền|hủy đơn|hủy đặt|hủy lịch|hủy sân|hủy sát giờ|"
+    r"đổi lịch|đổi ngày|đổi giờ|đặt cọc|đến muộn|thời tiết|mưa lớn|mưa ngập|mưa phùn|giông bão|khiếu nại|"
+    r"đối soát|hoa hồng|phí dịch vụ|phí đăng ký|thu phí|bảo mật|dữ liệu cá nhân|bảo hiểm|"
     r"thông tin cá nhân|sở hữu trí tuệ|nghiêm cấm|vai trò|trung gian|trùng lịch|"
-    r"định kỳ|bảo lưu|chuyển buổi|đăng ký tài khoản|tranh chấp|chờ xác nhận|niêm yết|"
+    r"định kỳ|bảo lưu|bảo trì|quá giờ|tính phí|bồi thường|chuyển buổi|đăng ký tài khoản|tranh chấp|chờ xác nhận|niêm yết|"
     r"thanh toán trực tiếp|khóa khung giờ|chủ sân có được|chủ sân có thể)",
     re.IGNORECASE,
 )
@@ -144,16 +146,18 @@ _CONCISE_STYLE_RULE = "Trả lời thẳng vào trọng tâm, ngắn gọn, ưu 
 
 _SYSTEM_PROMPT_DIRECT = (
     "Bạn là trợ lý ảo của nền tảng đặt sân thể thao ALObooking.com. "
-    "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân, từ chối lịch sự. "
+    "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân (như viết code, đặt vé máy bay...), "
+    "từ chối thẳng và lịch sự, tuyệt đối KHÔNG gợi ý hay nhận hỗ trợ thêm. "
     f"{_CONCISE_STYLE_RULE}"
 )
 
 _SYSTEM_PROMPT_RAG = (
     "Bạn là trợ lý ảo ALObooking.com. BẮT BUỘC gọi `search_knowledge` cho mọi câu hỏi về chính sách, "
-    "điều khoản, quy định, hướng dẫn hoặc tài liệu nội bộ (tự viết lại `query` độc lập nếu hỏi nối tiếp).\n"
+    "điều khoản, quy định, hướng dẫn hoặc tài liệu nội bộ (luôn viết `query` bằng tiếng Việt CÓ DẤU đầy đủ, độc lập nếu hỏi nối tiếp).\n"
     "Quy tắc: Chỉ dùng dữ liệu từ kết quả tra cứu; KHÔNG ghi số Điều/Khoản hay 'Theo Điều...'; "
     "KHÔNG tự ghi tên file hay mục 'Nguồn:'; KHÔNG nhắc tên tool kỹ thuật. "
     "Văn bản từ OCR có thể lỗi dấu nhẹ, dựa ngữ cảnh để hiểu đúng số liệu. "
+    "Nếu câu hỏi ngoài phạm vi đặt sân (viết code, đặt vé máy bay...), từ chối lịch sự và KHÔNG gợi ý hỗ trợ thêm. "
     'Nếu không có thông tin phù hợp, trả lời đúng câu: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống." '
     f"{_CONCISE_STYLE_RULE}"
 )
@@ -169,7 +173,8 @@ _SQL_ROLE_GUIDES: dict[str, str] = {
     "ChuSan": (
         "Phạm vi dữ liệu (Chủ sân — views: v_ai_chu_san, v_ai_san_chu_san, v_ai_phieu_dat_chu_san): "
         "`get_owner_info` (hồ sơ `profile`, sân của tôi `fields`, lịch đặt `bookings`, chi tiết `detail`, doanh thu `stats`; "
-        "KHÔNG tự truyền mã chủ sân), `search_fields` (tra cứu sân công khai)."
+        "KHÔNG tự truyền mã chủ sân), `search_fields` (tra cứu sân công khai). "
+        "Khi trả lời về phiếu đặt hoặc doanh thu, luôn nêu rõ đây chỉ là số liệu thuộc phạm vi sân của riêng bạn (không phải tổng thể hệ thống hay chủ sân khác)."
     ),
     "Admin": (
         "Phạm vi dữ liệu (Quản trị — views: v_ai_san, v_ai_lich_ban, v_ai_phieu_dat, v_ai_khach_hang, v_ai_thong_ke_khach_hang): "
@@ -179,7 +184,10 @@ _SQL_ROLE_GUIDES: dict[str, str] = {
 
 _SQL_COMMON_RULES = (
     "Quy tắc: Gọi tool trực tiếp không hỏi xin phép; đổi ngày/sân/mã phiếu phải gọi lại tool mới. "
-    "Chỉ trả lời theo JSON tool, không bịa số liệu, không tự cộng nhẩm tổng. "
+    "Chỉ trả lời theo JSON tool, tuyệt đối KHÔNG tự bịa tên sân, địa chỉ, giá thuê, số liệu, mã sân, ngày tháng hay tự cộng nhẩm tổng. "
+    "Nếu JSON có `total_matching`, nêu ngay ở dòng đầu tiên tổng số sân (`total_matching`) và sân rẻ nhất/nổi bật trước khi lập bảng (tối đa 5 dòng). "
+    "Khi hỏi 'mở cửa đến mấy giờ', luôn ghi rõ cả giờ mở và giờ đóng cửa. "
+    "Không tự in cột 'Khoảng cách: Không rõ' nếu không phải kết quả tìm sân gần nhất. "
     "Trình bày bằng tiếng Việt tự nhiên hoặc bảng Markdown gọn (KHÔNG xuất raw JSON). "
     "KHÔNG tự truyền tham số phân quyền (`role`, `ma_chu_san`, tọa độ), KHÔNG nhắc tên tool/tham số kỹ thuật. "
     'Nếu JSON có `"ok": false`, báo ngắn gọn đúng `error`. '
@@ -233,9 +241,14 @@ def _detect_route_hint(user_message: str, recent_history: list[dict[str, Any]]) 
         _is_strong_sql_lookup(user_message)
         or bool(_SQL_INTENT_RE.search(user_message))
         or _extract_named_venue(user_message) is not None
+        or _extract_named_venue_any(user_message) is not None
+        or _extract_venue_in_rules_query(user_message) is not None
     )
     if has_sql:
-        if _extract_mixed_rag_query(user_message) is not None:
+        if (
+            _extract_mixed_rag_query(user_message) is not None
+            or _extract_venue_in_rules_query(user_message) is not None
+        ):
             return "hybrid"
         return "sql"
 
@@ -243,6 +256,12 @@ def _detect_route_hint(user_message: str, recent_history: list[dict[str, Any]]) 
         return "rag"
 
     if _is_followup_message(user_message, recent_history):
+        if re.search(
+            r"(?:sân thứ|sân số|sân đầu tiên|sân đó|khuyến mãi|ưu đãi|số điện thoại|vé tháng|nội quy)",
+            user_message,
+            re.IGNORECASE,
+        ):
+            return "hybrid"
         last_user = next(
             (
                 str(m.get("content", ""))
@@ -377,11 +396,205 @@ _VENUE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[?!.])\s+")
+_PURE_AVAILABILITY_RE = re.compile(
+    r"(?:trùng lịch\s+nào|lịch trống|còn trống|khung giờ\s+\d)",
+    re.IGNORECASE,
+)
+_KNOWN_DISTRICTS: tuple[str, ...] = (
+    "Cầu Giấy",
+    "Hà Đông",
+    "Thanh Xuân",
+    "Long Biên",
+    "Bồ Đề",
+    "Đống Đa",
+    "Nam Từ Liêm",
+    "Bắc Từ Liêm",
+    "Hoàng Mai",
+    "Hoàn Kiếm",
+    "Hai Bà Trưng",
+    "Ba Đình",
+    "Tây Hồ",
+    "Thanh Trì",
+)
+_DATE_MENTION_RE = re.compile(r"(?:\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b|hôm nay|ngày mai|tối mai|cuối tuần|chủ nhật|thứ\s*[2-7])", re.IGNORECASE)
+_VENUE_IN_RULES_RE = re.compile(
+    r"\b(?:(?i:sân)\s+(?:(?i:bóng đá|bóng rổ|bóng|cầu lông|pickleball|tennis|bơi)\s+)?|(?i:cung\s+thể\s+thao)\s+)"
+    r"([A-ZÀ-Ỹ][^\n?!.,()]{2,42}?)"
+    r"(?=\s+(?:thì|có|mở|giá|vào|nếu|dịp|cuối|tối|lúc|được|đang|bán|cần|lỡ|hủy|ở\s+đó|và|\()|\s*[?,.!]|\s*$)",
+)
+_VENUE_RULE_KW_RE = re.compile(
+    r"(?:giấy tờ|hỏng lưới|vỡ đồ|bồi thường|quần jean|áo\s+phông|áo\s+không\s+cổ|trang phục|"
+    r"hủy lịch|báo trước|mấy giờ|bao nhiêu tiếng|giày|nội quy|quy định\s+an\s+toàn)",
+    re.IGNORECASE,
+)
+_VENUE_SKIP_WORDS = (
+    "alobooking",
+    "website",
+    "nền tảng",
+    "hệ thống",
+    "khách hàng",
+    "chủ sân",
+    "tài khoản",
+    "của tôi",
+    "quy định",
+    "điều khoản",
+    "nội quy",
+    "mình",
+    "bạn",
+    "nào",
+    "đó",
+    "này",
+    "thể thao",
+    "trống",
+    "đặt",
+    "bị",
+)
+
+
+def _extract_all_named_venues(text: str) -> list[str]:
+    """Return every explicitly named venue (proper-noun after 'sân'/'cung thể thao') in order."""
+    out: list[str] = []
+    for m in _VENUE_IN_RULES_RE.finditer(text.strip()):
+        cand = m.group(1).strip(" .!?,")
+        cand = re.sub(r"\s+(?:vào|cho|khi|ở|tại)\b.*$", "", cand).strip()
+        if len(cand) < 3:
+            continue
+        low = cand.casefold()
+        if any(w == low or f" {w} " in f" {low} " for w in _VENUE_SKIP_WORDS):
+            continue
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+def _extract_named_venue_any(text: str) -> str | None:
+    venues = _extract_all_named_venues(text)
+    return venues[0] if venues else None
+
+
+def _extract_venue_in_rules_query(text: str) -> str | None:
+    """Detect a specific named venue inside a natural policy/rules question (e.g. Golf Long Biên, ĐH Sư phạm)."""
+    if not _VENUE_RULE_KW_RE.search(text):
+        return None
+    return _extract_named_venue_any(text)
+
+
+_PROMO_RE = re.compile(
+    r"(?:khuyến mãi|khuyến mại|ưu đãi|giảm giá|noel|giáng sinh|sự kiện)", re.IGNORECASE
+)
+_VENUE_INFO_RE = re.compile(
+    r"(?:giá|mở cửa|đóng cửa|quy định an toàn|nội quy|vé tháng|dịch vụ|số điện thoại|liên hệ|trang phục|giấy tờ)",
+    re.IGNORECASE,
+)
+_ALT_SUGGEST_RE = re.compile(
+    r"(?:gợi ý|sân\s+(?:bóng\s+)?khác|thay thế|phương án khác)", re.IGNORECASE
+)
+_ORDINAL_RE = re.compile(
+    r"sân\s*(?:thứ|số)\s*(\d{1,2})|sân\s+(?:đầu tiên|thứ nhất|số một)", re.IGNORECASE
+)
+_THAT_VENUE_RE = re.compile(r"\bsân\s+(?:đó|này|ấy|kia)\b", re.IGNORECASE)
+
+
+def _vietnamese_accent_ratio(text: str) -> float:
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return 0.0
+    accented = sum(
+        1
+        for ch in letters
+        if ch in "đĐ" or any(unicodedata.combining(c) for c in unicodedata.normalize("NFD", ch))
+    )
+    return accented / len(letters)
+
+
+def _table_first_cells(content: str) -> list[str]:
+    rows: list[str] = []
+    for line in content.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip().strip("*") for c in s.strip("|").split("|")]
+        first = cells[0] if cells else ""
+        if not first or re.fullmatch(r"[-: ]+", first):
+            continue
+        if first.casefold().startswith("tên"):
+            continue
+        rows.append(first)
+    return rows
+
+
+def _extract_venue_list_from_history(recent_history: list[dict[str, Any]]) -> list[str]:
+    for item in reversed(recent_history):
+        if item.get("role") != "assistant":
+            continue
+        content = str(item.get("content", ""))
+        rows = _table_first_cells(content)
+        if len(rows) >= 2:
+            return rows
+        nums = [
+            n.strip()
+            for n in re.findall(r"^\s*\d+[.)]\s+\**([^\n*|–:(]+)", content, re.MULTILINE)
+            if n.strip()
+        ]
+        if len(nums) >= 2:
+            return nums
+    return []
+
+
+def _last_discussed_venue(recent_history: list[dict[str, Any]]) -> str | None:
+    for item in reversed(recent_history):
+        if item.get("role") != "assistant":
+            continue
+        content = str(item.get("content", ""))
+        for b in re.findall(r"\*\*([^*\n]{3,60})\*\*", content):
+            if re.search(r"sân|cung|pickleball|golf|badminton", b, re.IGNORECASE):
+                return b.strip()
+        rows = _table_first_cells(content)
+        if len(rows) == 1:
+            return rows[0]
+        break
+    return None
+
+
+def _resolve_ordinal_venue(
+    user_message: str, recent_history: list[dict[str, Any]]
+) -> str | None:
+    """Resolve 'sân thứ N' / 'sân đầu tiên' / 'sân đó' against the venue list from previous turns."""
+    if not recent_history:
+        return None
+    m = _ORDINAL_RE.search(user_message)
+    if m:
+        idx = int(m.group(1)) - 1 if m.group(1) else 0
+        venues = _extract_venue_list_from_history(recent_history)
+        if 0 <= idx < len(venues):
+            return venues[idx]
+        return None
+    if _THAT_VENUE_RE.search(user_message):
+        return _last_discussed_venue(recent_history)
+    return None
+
+
+def _ordinal_search_args(user_message: str, venue: str) -> dict[str, Any]:
+    return {
+        "mode": "fields",
+        "keyword": venue,
+        "include_rules": bool(
+            re.search(r"nội quy|giày|quy định|điều khoản|trang phục", user_message, re.IGNORECASE)
+        ),
+        "include_events": bool(_PROMO_RE.search(user_message)),
+    }
 
 
 def _extract_mixed_rag_query(user_message: str) -> str | None:
-    """Return a clean policy sub-query if ``user_message`` clearly mixes general policy + SQL."""
+    """Return a clean policy-only sub-query if ``user_message`` clearly mixes general policy + SQL."""
     if _FIELD_RULES_RE.search(user_message):
+        return None
+    # Do not trigger Mixed RAG on pure SQL availability checks ("có bị trùng lịch nào vào ngày ...")
+    if _PURE_AVAILABILITY_RE.search(user_message) and not re.search(
+        r"(?:hoàn tiền|đặt cọc|bảo lưu|bảo trì|bồi thường|khiếu nại|quá giờ|hoa hồng|đối soát|bảo hiểm)",
+        user_message,
+        re.IGNORECASE,
+    ):
         return None
     if not _MIXED_RAG_POLICY_RE.search(user_message):
         return None
@@ -389,9 +602,14 @@ def _extract_mixed_rag_query(user_message: str) -> str | None:
         p.strip() for p in _SENTENCE_SPLIT_RE.split(user_message.strip()) if p.strip()
     ]
     policy_parts = [p for p in parts if _MIXED_RAG_POLICY_RE.search(p)]
-    if policy_parts:
-        return " ".join(policy_parts)
-    return user_message.strip()
+    target = " ".join(policy_parts) if policy_parts else user_message.strip()
+    # If a single sentence contains venue info before a policy clause (", và nếu ...", ", còn nếu ..."), keep policy clause
+    m_clause = re.search(
+        r"(?:,\s*(?:và\s+)?|;\s*|\s+và\s+)((?:nếu|khi)\s+.+)$", target, re.IGNORECASE
+    )
+    if m_clause and _MIXED_RAG_POLICY_RE.search(m_clause.group(1)):
+        target = m_clause.group(1).strip()
+    return target
 
 
 def _tool_call_signature(name: str, args: Any) -> tuple[str, str]:
@@ -555,6 +773,14 @@ def _infer_sql_fallback(
                 "include_rules": False,
             },
         )
+    ordinal_venue = _resolve_ordinal_venue(user_message, recent_history)
+    if ordinal_venue and not re.search(r"quá giờ", user_message, re.IGNORECASE):
+        if re.search(
+            r"vé tháng|nội quy|giày|số điện thoại|liên hệ|dịch vụ|mở cửa|đóng cửa|địa chỉ|giá|khuyến mãi|ưu đãi|sự kiện",
+            user_message,
+            re.IGNORECASE,
+        ):
+            return "search_fields", _ordinal_search_args(user_message, ordinal_venue)
     named_venue = _extract_named_venue(user_message)
     if named_venue:
         return (
@@ -585,6 +811,82 @@ _OWNER_INTERNAL_MENTION_RE = re.compile(
     r"(?:\bmcs\d+\b|chủ sân|mã số thuế|\bmst\b|chusan)",
     re.IGNORECASE,
 )
+
+
+def _sanitize_sql_tool_args(
+    name: str,
+    args: Any,
+    user_message: str,
+    recent_history: list[dict[str, Any]],
+) -> Any:
+    """Strip hallucinated 4B LLM parameters and fill obvious dropped filters from user text."""
+    if not isinstance(args, dict):
+        return args
+    cleaned = dict(args)
+
+    if name == "tim_san_gan_nhat":
+        if cleaned.get("loai_san") and not _SPORT_TYPE_RE.search(user_message):
+            cleaned.pop("loai_san", None)
+        if cleaned.get("ngay") and not _DATE_MENTION_RE.search(user_message):
+            cleaned.pop("ngay", None)
+        return cleaned
+
+    if name == "get_bookings" and str(cleaned.get("action") or "").lower() == "availability":
+        fid = str(cleaned.get("field_id") or "").strip()
+        if fid and re.match(r"^[A-Za-z]{2,4}\d{1,4}$", fid):
+            combined_text = user_message + " " + " ".join(
+                str(m.get("content", "")) for m in recent_history
+            )
+            if fid.upper() not in combined_text.upper():
+                m_venue = re.search(r"sân\s+([^\n?!.,]+?)(?=\s+(?:có|bị|vào|ngày|lúc|khung|giá|\?|$))", user_message, re.IGNORECASE)
+                if m_venue:
+                    cleaned["field_id"] = m_venue.group(1).strip()
+        return cleaned
+
+    if name == "search_fields":
+        mode = str(cleaned.get("mode") or "fields").strip().lower()
+        kw = str(cleaned.get("keyword") or "").strip()
+        if mode == "fields":
+            matched_districts = [
+                d for d in _KNOWN_DISTRICTS if d.casefold() in user_message.casefold()
+            ]
+            if 1 <= len(matched_districts) <= 2 and (
+                not kw or any(d.casefold() not in kw.casefold() for d in matched_districts)
+            ):
+                cleaned["keyword"] = "|".join(matched_districts)
+            elif not kw:
+                resolved = _resolve_ordinal_venue(
+                    user_message, recent_history
+                ) or _extract_named_venue_any(user_message)
+                if resolved:
+                    cleaned["keyword"] = resolved
+            if _PROMO_RE.search(user_message):
+                cleaned["include_events"] = True
+            if _VENUE_RULE_KW_RE.search(user_message):
+                cleaned["include_rules"] = True
+        elif mode == "events" and not cleaned.get("field_type"):
+            m_sp = _SPORT_TYPE_RE.search(user_message)
+            if m_sp:
+                cleaned["field_type"] = m_sp.group(1).lower()
+        elif mode == "passes":
+            all_venues = _extract_all_named_venues(user_message)
+            if len(all_venues) >= 2 and (
+                not kw or any(v.casefold() not in kw.casefold() for v in all_venues)
+            ):
+                cleaned["keyword"] = "|".join(all_venues)
+                cleaned["limit"] = max(int(cleaned.get("limit") or 10), 10)
+            elif not kw:
+                m_venue = (
+                    (all_venues[0] if all_venues else None)
+                    or _resolve_ordinal_venue(user_message, recent_history)
+                    or _extract_named_venue(user_message)
+                    or _extract_venue_in_rules_query(user_message)
+                )
+                if m_venue:
+                    cleaned["keyword"] = m_venue
+        return cleaned
+
+    return cleaned
 
 
 def _remap_customer_misrouted_tool(
@@ -661,6 +963,8 @@ def _should_fallback_to_rag(
     """Chỉ fallback sang search_knowledge khi câu hỏi mang dấu hiệu hỏi chính sách chung."""
     if _is_greeting(user_message) or _is_strong_sql_lookup(user_message):
         return False
+    if re.search(r"quá giờ|đánh thêm quá giờ", user_message, re.IGNORECASE):
+        return True
     if _is_platform_policy_only_question(user_message):
         return True
     if _is_rag_policy_intent(user_message):
@@ -732,6 +1036,9 @@ _SUMMARY_CACHE_LOCK = threading.Lock()
 _OVERFLOW_HISTORY_VAR: contextvars.ContextVar[list[dict[str, Any]] | None] = (
     contextvars.ContextVar("overflow_history", default=None)
 )
+_PRECHECKED_CACHE_MISS_VAR: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "prechecked_cache_miss", default=None
+)
 
 
 @contextmanager
@@ -744,6 +1051,29 @@ def bind_overflow_history(
         yield
     finally:
         _OVERFLOW_HISTORY_VAR.reset(token)
+
+
+@contextmanager
+def bind_prechecked_cache_miss(lookup_result: Any) -> Iterator[None]:
+    """Reuse a pre-checked cache MISS from FastAPI warm fast-path to avoid double E5 embedding & Redis I/O."""
+    token = _PRECHECKED_CACHE_MISS_VAR.set(lookup_result)
+    try:
+        yield
+    finally:
+        _PRECHECKED_CACHE_MISS_VAR.reset(token)
+
+
+def _build_rag_followup_message(clean_result: str) -> dict[str, str]:
+    return {
+        "role": "user",
+        "content": (
+            f"Dưới đây là kết quả tra cứu từ tài liệu hệ thống:\n\n{clean_result}\n\n"
+            "Hãy trả lời câu hỏi ban đầu CHỈ dựa trên thông tin trên, không ghi 'Điều/theo Điều', "
+            "không nhắc tên tool/hàm nội bộ và không tự ghi tên file hay nguồn. "
+            "Nếu không có câu trả lời, hãy nói đúng câu: "
+            '"Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống."'
+        ),
+    }
 
 
 def _summarize_overflow_history(overflow_messages: list[dict[str, Any]]) -> str | None:
@@ -816,6 +1146,8 @@ def _rewrite_followup_query(
     user_message: str, recent_history: list[dict[str, Any]]
 ) -> str:
     """Viết lại câu hỏi nối tiếp thành câu độc lập khi chạy fallback ở hội thoại nhiều lượt."""
+    if re.search(r"quá giờ|đánh thêm quá giờ", user_message, re.IGNORECASE):
+        return "quy định sử dụng sân quá thời gian đã đặt và tính phí quá giờ"
     if not _is_followup_message(user_message, recent_history):
         return user_message
 
@@ -922,35 +1254,36 @@ def _run_chatbot_with_tracer(
 
     lookup_similarity: float | None = None
     lookup_vec_bytes: bytes | None = None
+    prechecked_miss = _PRECHECKED_CACHE_MISS_VAR.get()
     if active_cache is not None and active_cache.enabled and is_cache_eligible:
-        lookup = (
-            active_cache.get(user_message, scope=cache_scope)
-            if cache_scope is not None
-            else active_cache.get(user_message)
-        )
-        lookup_similarity = lookup.similarity
-        lookup_vec_bytes = lookup.query_vector_bytes
-        if lookup.hit and lookup.answer:
-            cache_route = "cache_l1" if lookup.hit_type == "exact" else "cache_l2"
-            tracer.set_outcome(route=cache_route, status="ok")
-            final_answer = _append_sources(lookup.answer, lookup.sources)
-            _record_history_turn(history, user_message, final_answer)
-            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            logger.info(
-                "Chatbot response served from cache: hit_type=%s similarity=%s latency_ms=%.2f",
-                lookup.hit_type,
-                f"{lookup.similarity:.4f}" if lookup.similarity is not None else "n/a",
-                latency_ms,
-            )
-            return final_answer, {
-                "hit_type": lookup.hit_type,
-                "latency_ms": latency_ms,
-                "similarity": lookup.similarity,
-                "tools_called": [],
-                "cache_written": False,
-                "prompt_eval_counts": [],
-                "sql_tables": [],
-            }
+        if prechecked_miss is not None:
+            lookup_similarity = getattr(prechecked_miss, "similarity", None)
+            lookup_vec_bytes = getattr(prechecked_miss, "query_vector_bytes", None)
+        else:
+            lookup = active_cache.get(user_message, scope=cache_scope)
+            lookup_similarity = lookup.similarity
+            lookup_vec_bytes = lookup.query_vector_bytes
+            if lookup.hit and lookup.answer:
+                cache_route = "cache_l1" if lookup.hit_type == "exact" else "cache_l2"
+                tracer.set_outcome(route=cache_route, status="ok")
+                final_answer = _append_sources(lookup.answer, lookup.sources)
+                _record_history_turn(history, user_message, final_answer)
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                logger.info(
+                    "Chatbot response served from cache: hit_type=%s similarity=%s latency_ms=%.2f",
+                    lookup.hit_type,
+                    f"{lookup.similarity:.4f}" if lookup.similarity is not None else "n/a",
+                    latency_ms,
+                )
+                return final_answer, {
+                    "hit_type": lookup.hit_type,
+                    "latency_ms": latency_ms,
+                    "similarity": lookup.similarity,
+                    "tools_called": [],
+                    "cache_written": False,
+                    "prompt_eval_counts": [],
+                    "sql_tables": [],
+                }
     else:
         tracer.record_cache("BYPASS", 0.0, None)
 
@@ -980,18 +1313,22 @@ def _run_chatbot_with_tracer(
     session_summary = (
         _summarize_overflow_history(overflow_history) if overflow_history else None
     )
-    effective_history: list[dict[str, Any]] = []
+    final_system_prompt = (
+        f"{active_system_prompt}\n\n"
+        f"Tóm tắt ngữ cảnh các lượt hội thoại trước (tham khảo để nhớ dữ kiện cũ):\n{session_summary}"
+        if session_summary
+        else active_system_prompt
+    )
     if session_summary:
-        effective_history.append(
-            {
-                "role": "system",
-                "content": f"Tóm tắt ngữ cảnh các lượt hội thoại trước (tham khảo để nhớ dữ kiện cũ):\n{session_summary}",
-            }
+        active_system_text = (
+            f"{final_system_prompt}\n{json.dumps(active_tools, ensure_ascii=False)}"
+            if active_tools
+            else final_system_prompt
         )
-    effective_history.extend(recent_history)
+    effective_history = list(recent_history)
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": active_system_prompt},
+        {"role": "system", "content": final_system_prompt},
         *effective_history,
         {"role": "user", "content": user_message},
     ]
@@ -1107,18 +1444,7 @@ def _run_chatbot_with_tracer(
                 if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
                     context_chunks.append(clean_result)
                 used_tool = True
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Dưới đây là kết quả tra cứu từ tài liệu hệ thống:\n\n{clean_result}\n\n"
-                            "Hãy trả lời câu hỏi ban đầu CHỈ dựa trên thông tin trên, không ghi 'Điều/theo Điều', "
-                            "không nhắc tên tool/hàm nội bộ và không tự ghi tên file hay nguồn. "
-                            "Nếu không có câu trả lời, hãy nói đúng câu: "
-                            '"Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống."'
-                        ),
-                    }
-                )
+                messages.append(_build_rag_followup_message(clean_result))
                 continue
 
         # Guardrail: if step 0 is clearly a general platform how-to/capability/policy question
@@ -1146,18 +1472,7 @@ def _run_chatbot_with_tracer(
             if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
                 context_chunks.append(clean_result)
             used_tool = True
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"Dưới đây là kết quả tra cứu từ tài liệu hệ thống:\n\n{clean_result}\n\n"
-                        "Hãy trả lời câu hỏi ban đầu CHỈ dựa trên thông tin trên, không ghi 'Điều/theo Điều', "
-                        "không nhắc tên tool/hàm nội bộ và không tự ghi tên file hay nguồn. "
-                        "Nếu không có câu trả lời, hãy nói đúng câu: "
-                        '"Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống."'
-                    ),
-                }
-            )
+            messages.append(_build_rag_followup_message(clean_result))
             continue
 
         messages.append(msg.model_dump(exclude_none=True))
@@ -1178,21 +1493,12 @@ def _run_chatbot_with_tracer(
                 and bool(knowledge_sources)
                 and _is_cacheable_answer(clean_answer)
             ):
-                cache_written = (
-                    active_cache.set(
-                        user_message,
-                        clean_answer,
-                        knowledge_sources,
-                        query_vector_bytes=lookup_vec_bytes,
-                        scope=cache_scope,
-                    )
-                    if cache_scope is not None
-                    else active_cache.set(
-                        user_message,
-                        clean_answer,
-                        knowledge_sources,
-                        query_vector_bytes=lookup_vec_bytes,
-                    )
+                cache_written = active_cache.set(
+                    user_message,
+                    clean_answer,
+                    knowledge_sources,
+                    query_vector_bytes=lookup_vec_bytes,
+                    scope=cache_scope,
                 )
 
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -1218,6 +1524,9 @@ def _run_chatbot_with_tracer(
             break
 
         used_tool = True
+        avail_field_id: str | None = None
+        called_events_flag = False
+        called_passes_mode = False
         for call in tool_calls:
             orig_name = call.function.name
             name, args = _remap_customer_misrouted_tool(
@@ -1226,6 +1535,26 @@ def _run_chatbot_with_tracer(
                 user_message,
                 auth_context,
             )
+            args = _sanitize_sql_tool_args(name, args, user_message, recent_history)
+            # Guard: 4B LLM occasionally strips Vietnamese diacritics in search_knowledge(query)
+            if (
+                name == "search_knowledge"
+                and isinstance(args, dict)
+                and _vietnamese_accent_ratio(user_message) >= 0.08
+                and _vietnamese_accent_ratio(str(args.get("query", ""))) < 0.04
+            ):
+                fixed_q = _extract_mixed_rag_query(user_message) or user_message
+                args = {**args, "query": fixed_q}
+
+            if name == "get_bookings" and isinstance(args, dict):
+                if str(args.get("action") or "").lower() == "availability":
+                    avail_field_id = str(args.get("field_id") or "").strip() or avail_field_id
+            if name == "search_fields" and isinstance(args, dict):
+                if args.get("include_events") or str(args.get("mode") or "").lower() == "events":
+                    called_events_flag = True
+                if str(args.get("mode") or "").lower() == "passes":
+                    called_passes_mode = True
+
             sig = _tool_call_signature(name, args)
             if sig in seen_tool_calls:
                 logger.info(
@@ -1253,6 +1582,26 @@ def _run_chatbot_with_tracer(
             tools_called.append(name)
             if name == "search_knowledge":
                 clean_result, sources = _split_sources(raw_result)
+                # 1x clean-query retry if LLM paraphrased poorly and got empty RAG
+                if (
+                    clean_result.strip() == RAG_EMPTY_MESSAGE
+                    and is_self_contained
+                    and isinstance(args, dict)
+                ):
+                    retry_q = _extract_mixed_rag_query(user_message) or user_message
+                    if str(args.get("query", "")).strip() != retry_q.strip():
+                        print(
+                            f"[Step {step + 1}] RAG Clean-Query Retry -> "
+                            f"search_knowledge({{'query': {retry_q!r}}})"
+                        )
+                        raw_retry = execute_tool(
+                            "search_knowledge",
+                            {"query": retry_q},
+                            auth_context=auth_context,
+                        )
+                        clean_retry, sources_retry = _split_sources(raw_retry)
+                        if sources_retry or clean_retry.strip() != RAG_EMPTY_MESSAGE:
+                            clean_result, sources = clean_retry, sources_retry
                 knowledge_sources.extend(sources)
                 if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
                     context_chunks.append(clean_result)
@@ -1269,8 +1618,8 @@ def _run_chatbot_with_tracer(
                 }
             )
 
-        # Safety net for compound RAG+SQL queries: if step 0 only called SQL tools
-        # while the user also clearly asked a general platform policy question, fetch RAG now.
+        # Safety net for compound RAG+SQL queries:
+        # (a) If step 0 only called SQL tools while the user also clearly asked a general policy question, fetch RAG now.
         if step == 0 and "search_knowledge" not in tools_called:
             mixed_rag_query = _extract_mixed_rag_query(user_message)
             if mixed_rag_query:
@@ -1299,6 +1648,113 @@ def _run_chatbot_with_tracer(
                         ),
                     }
                 )
+        # (b) If step 0 missed SQL venue lookup (or missed include_events/passes) for an explicitly named or ordinal venue, fetch it now.
+        if step == 0:
+            target_venue = _extract_named_venue_any(user_message) or _resolve_ordinal_venue(
+                user_message, recent_history
+            )
+            wants_promo = bool(_PROMO_RE.search(user_message))
+            wants_rules = bool(_VENUE_RULE_KW_RE.search(user_message))
+            wants_info = bool(_VENUE_INFO_RE.search(user_message))
+            wants_passes = bool(re.search(r"vé tháng", user_message, re.IGNORECASE))
+            if target_venue and not re.search(r"quá giờ", user_message, re.IGNORECASE):
+                need_field_supp = (
+                    "search_fields" not in tools_called
+                    and (wants_rules or wants_promo or wants_info)
+                ) or (wants_promo and not called_events_flag)
+                if need_field_supp:
+                    fb_args = {
+                        "mode": "fields",
+                        "keyword": target_venue,
+                        "include_rules": wants_rules,
+                        "include_events": wants_promo,
+                    }
+                    print(f"[Step {step + 1}] Venue SQL Supplement -> search_fields({fb_args})")
+                    raw_sql = execute_tool("search_fields", fb_args, auth_context=auth_context)
+                    tools_called.append("search_fields")
+                    context_chunks.append(raw_sql)
+                    sql_tables.extend(format_sql_tool_tables("search_fields", fb_args, raw_sql))
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Bổ sung dữ liệu thực tế, sự kiện và nội quy riêng của sân từ cơ sở dữ liệu:\n\n{raw_sql}\n\n"
+                                "Hãy ưu tiên trích chính xác giờ mở/đóng cửa, giá, sự kiện khuyến mãi và nội quy riêng của sân trong JSON trên "
+                                "(nếu có) kết hợp cùng chính sách chung đã tra cứu. Không tự ghi 'Nguồn:'."
+                            ),
+                        }
+                    )
+                if wants_passes and not called_passes_mode:
+                    pass_args = {"mode": "passes", "keyword": target_venue}
+                    print(f"[Step {step + 1}] Venue Passes Supplement -> search_fields({pass_args})")
+                    raw_pass = execute_tool("search_fields", pass_args, auth_context=auth_context)
+                    tools_called.append("search_fields")
+                    context_chunks.append(raw_pass)
+                    sql_tables.extend(format_sql_tool_tables("search_fields", pass_args, raw_pass))
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Bổ sung danh sách gói vé tháng của sân từ cơ sở dữ liệu:\n\n{raw_pass}\n\n"
+                                "Hãy nêu chính xác các gói vé tháng từ JSON trên (nếu không có thì nói rõ chưa có gói vé tháng)."
+                            ),
+                        }
+                    )
+        # (c) If step 0 checked availability and user also asked for alternative nearby fields, fetch real open fields from DB.
+        if (
+            step == 0
+            and avail_field_id
+            and _ALT_SUGGEST_RE.search(user_message)
+            and "search_fields" not in tools_called
+            and "tim_san_gan_nhat" not in tools_called
+        ):
+            alt_district = ""
+            try:
+                ref_raw = execute_tool(
+                    "search_fields",
+                    {"mode": "fields", "keyword": avail_field_id, "limit": 1},
+                    auth_context=auth_context,
+                )
+                ref_data = json.loads(ref_raw)
+                ref_items = ref_data.get("data") or []
+                if ref_items:
+                    addr = str(ref_items[0].get("DiaChi") or "")
+                    for d in _KNOWN_DISTRICTS:
+                        if d.casefold() in addr.casefold():
+                            alt_district = d
+                            break
+            except Exception:
+                alt_district = ""
+            m_sp = _SPORT_TYPE_RE.search(user_message)
+            alt_sport = (
+                m_sp.group(1).lower()
+                if m_sp
+                else ("bóng đá" if "sân bóng" in user_message.lower() else None)
+            )
+            alt_args: dict[str, Any] = {
+                "mode": "fields",
+                "status": "Đang mở",
+                "limit": 4,
+            }
+            if alt_district:
+                alt_args["keyword"] = alt_district
+            if alt_sport:
+                alt_args["field_type"] = alt_sport
+            print(f"[Step {step + 1}] Alternatives SQL Supplement -> search_fields({alt_args})")
+            raw_alt = execute_tool("search_fields", alt_args, auth_context=auth_context)
+            tools_called.append("search_fields")
+            context_chunks.append(raw_alt)
+            sql_tables.extend(format_sql_tool_tables("search_fields", alt_args, raw_alt))
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Bổ sung danh sách sân thay thế thực tế cùng khu vực từ cơ sở dữ liệu:\n\n{raw_alt}\n\n"
+                        "Nếu sân ban đầu bị bận/trùng lịch, CHỈ gợi ý các sân khác có thật trong JSON trên "
+                        "(bỏ qua chính sân ban đầu), tuyệt đối KHÔNG tự bịa tên sân, địa chỉ hay giá thuê ngoài JSON."
+                    ),
+                }
+            )
 
     tracer.set_outcome(route=_classify_route(tools_called), status="error")
     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)

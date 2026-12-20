@@ -38,7 +38,31 @@ DEFAULT_LIMIT = 5
 MAX_LIMIT = 10
 MAX_EVENTS_PER_FIELD = 5
 DEFAULT_UPCOMING_DAYS = 7
-MAX_UPCOMING_DAYS = 14
+MAX_UPCOMING_DAYS = 31
+
+_SPORT_TYPE_ALIASES: dict[str, str] = {
+    "badminton": "cầu lông",
+    "football": "bóng đá",
+    "soccer": "bóng đá",
+    "basketball": "bóng rổ",
+    "swimming": "bơi",
+    "swim": "bơi",
+    "pool": "bơi",
+    "tennis": "tennis",
+    "pickleball": "pickleball",
+    "golf": "golf",
+}
+
+
+def normalize_field_type(value: str | None) -> str | None:
+    """Normalize English/shorthand sport types into Vietnamese DB substrings."""
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return None
+    mapped = _SPORT_TYPE_ALIASES.get(cleaned.casefold())
+    if mapped:
+        return mapped
+    return cleaned
 
 _FIELD_CODE_RE = re.compile(r"^[A-Za-z]{2,4}\d{1,4}$")
 _STATUS_CODE_RE = re.compile(r"^TT\d{2}$", re.IGNORECASE)
@@ -113,47 +137,17 @@ def search_fields(
     """
     safe_limit = _clamp_limit(limit)
     kw = _clean_text(keyword)
-    ftype = _clean_text(field_type)
+    ftype = normalize_field_type(field_type)
     st = _normalize_status(status)
 
-    conditions: list[str] = []
-    params: list[Any] = []
-
-    if kw:
-        if _FIELD_CODE_RE.match(kw):
-            # Direct PK lookup on San(MaSan)
-            conditions.append("MaSan = ?")
-            params.append(kw.upper())
-        else:
-            pat = _like_pattern(kw)
-            conditions.append(
-                "(vi_lower(TenSan) LIKE ? ESCAPE '\\' "
-                "OR vi_lower(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
-                "OR vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
-                "OR vi_lower(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
-            )
-            params.extend([pat, pat, pat, pat])
-
-    if ftype:
-        conditions.append("vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\'")
-        params.append(_like_pattern(ftype))
-
-    if max_price is not None:
-        conditions.append("GiaTheoGio IS NOT NULL AND GiaTheoGio <= ?")
-        params.append(max_price)
-
-    if st:
-        if _STATUS_CODE_RE.match(st):
-            conditions.append("MaTrangThai = ?")
-            params.append(st.upper())
-        else:
-            conditions.append("vi_lower(COALESCE(TenTrangThai, '')) LIKE ? ESCAPE '\\'")
-            params.append(_like_pattern(st))
-
+    conditions, params = _build_search_fields_where(
+        kw=kw, ftype=ftype, max_price=max_price, st=st
+    )
     where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     sql = (
         "SELECT MaSan, TenSan, TenLoaiSan, Diachi, GioBatDau, GioKetThuc, "
-        "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang "
+        "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang, "
+        "COUNT(*) OVER() AS _TotalMatching "
         f"FROM v_ai_san{where_sql} "
         "ORDER BY MaSan ASC "
         "LIMIT ?"
@@ -215,6 +209,66 @@ def search_fields(
                 item["SuKien"] = combined[:MAX_EVENTS_PER_FIELD]
 
     return fields
+
+
+def _build_search_fields_where(
+    *,
+    kw: str | None = None,
+    ftype: str | None = None,
+    max_price: float | None = None,
+    st: str | None = None,
+) -> tuple[list[str], list[Any]]:
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    if kw:
+        parts = [p.strip() for p in kw.split("|") if p.strip()]
+        if len(parts) > 1:
+            group: list[str] = []
+            for part in parts:
+                if _FIELD_CODE_RE.match(part):
+                    group.append("MaSan = ?")
+                    params.append(part.upper())
+                else:
+                    pat = _like_pattern(part)
+                    group.append(
+                        "(vi_lower(TenSan) LIKE ? ESCAPE '\\' "
+                        "OR vi_lower(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
+                        "OR vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
+                        "OR vi_lower(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([pat, pat, pat, pat])
+            conditions.append("(" + " OR ".join(group) + ")")
+        elif _FIELD_CODE_RE.match(kw):
+            conditions.append("MaSan = ?")
+            params.append(kw.upper())
+        else:
+            pat = _like_pattern(kw)
+            conditions.append(
+                "(vi_lower(TenSan) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
+                "OR vi_lower(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pat, pat, pat, pat])
+
+    if ftype:
+        conditions.append("vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(ftype))
+
+    if max_price is not None:
+        conditions.append("GiaTheoGio IS NOT NULL AND GiaTheoGio <= ?")
+        params.append(max_price)
+
+    if st:
+        if _STATUS_CODE_RE.match(st):
+            conditions.append("MaTrangThai = ?")
+            params.append(st.upper())
+        else:
+            conditions.append("vi_lower(COALESCE(TenTrangThai, '')) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(st))
+
+    return conditions, params
 
 
 def search_customer(
@@ -422,9 +476,22 @@ def get_field_monthly_passes(
         raise ValueError("field_name is required")
 
     safe_limit = _clamp_limit(limit)
-    if _FIELD_CODE_RE.match(target):
+    parts = [p.strip() for p in target.split("|") if p.strip()]
+    if len(parts) > 1:
+        group: list[str] = []
+        params: list[Any] = []
+        for part in parts:
+            if _FIELD_CODE_RE.match(part):
+                group.append("MaSan = ?")
+                params.append(part.upper())
+            else:
+                group.append("vi_lower(TenSan) LIKE ? ESCAPE '\\'")
+                params.append(_like_pattern(part))
+        where_sql = "WHERE " + " OR ".join(group)
+        params.append(max(safe_limit, MAX_LIMIT))
+    elif _FIELD_CODE_RE.match(target):
         where_sql = "WHERE MaSan = ?"
-        params: list[Any] = [target.upper(), safe_limit]
+        params = [target.upper(), safe_limit]
     else:
         where_sql = "WHERE vi_lower(TenSan) LIKE ? ESCAPE '\\'"
         params = [_like_pattern(target), safe_limit]
@@ -500,12 +567,13 @@ def _resolve_event_window(
 
 def get_upcoming_events(
     field_keyword: str | None = None,
+    field_type: str | None = None,
     days_ahead: int = DEFAULT_UPCOMING_DAYS,
     reference_date: str | date | None = None,
     limit: int = DEFAULT_LIMIT,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve upcoming events within the next ``days_ahead`` days (default 7, ideal 5-7 days)."""
+    """Retrieve upcoming events within the next ``days_ahead`` days (supports optional ``field_type`` filter)."""
     safe_limit = _clamp_limit(limit)
     safe_days = max(1, min(int(days_ahead), MAX_UPCOMING_DAYS))
     if isinstance(reference_date, date):
@@ -517,19 +585,28 @@ def get_upcoming_events(
     window_end = ref_day + timedelta(days=safe_days)
 
     kw = _clean_text(field_keyword)
+    ftype = normalize_field_type(field_type)
     params: list[Any] = []
-    where_sql = ""
+    conditions: list[str] = []
     if kw:
         if _FIELD_CODE_RE.match(kw):
-            where_sql = " WHERE MaSan = ? OR MaSan IS NULL"
+            conditions.append("(e.MaSan = ? OR e.MaSan IS NULL)")
             params.append(kw.upper())
         else:
-            where_sql = " WHERE vi_lower(COALESCE(TenSan, '')) LIKE ? ESCAPE '\\' OR MaSan IS NULL"
+            conditions.append(
+                "(vi_lower(COALESCE(e.TenSan, '')) LIKE ? ESCAPE '\\' OR e.MaSan IS NULL)"
+            )
             params.append(_like_pattern(kw))
+    if ftype:
+        conditions.append("vi_lower(COALESCE(s.TenLoaiSan, '')) LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(ftype))
 
+    where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     sql = (
-        "SELECT MaSan, TenSan, TenSuKien, NgayBatDau, NgayKetThuc, Noidung "
-        f"FROM v_ai_san_su_kien{where_sql}"
+        "SELECT e.MaSan, e.TenSan, e.TenSuKien, e.NgayBatDau, e.NgayKetThuc, e.Noidung "
+        "FROM v_ai_san_su_kien e "
+        "LEFT JOIN v_ai_san s ON s.MaSan = e.MaSan"
+        f"{where_sql}"
     )
     with ai_readonly_connection(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
@@ -1108,7 +1185,7 @@ def find_nearest_fields(
         end_m = parsed_end
 
     dv_clean = _clean_text(dich_vu)
-    ls_clean = _clean_text(loai_san)
+    ls_clean = normalize_field_type(loai_san)
 
     conditions: list[str] = [
         "s.MaTrangThai = 'TT05'",

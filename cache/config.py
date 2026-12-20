@@ -143,7 +143,9 @@ class CacheConfig:
     ttl_seconds: int = 3600
     sliding_ttl: bool = True
     semantic_enabled: bool = True
-    semantic_similarity_threshold: float = 0.97
+    semantic_similarity_threshold: float = 0.85
+    semantic_rerank_enabled: bool = True
+    semantic_rerank_threshold: float = 0.65
     socket_timeout: float = 0.5
     circuit_cooldown_seconds: float = 30.0
     version_tag: str = "v_default"
@@ -175,7 +177,15 @@ def load_cache_config(env_path: Path | None = None) -> CacheConfig:
         semantic_enabled=_get_bool("SEMANTIC_CACHE_ENABLED", True, dotenv),
         semantic_similarity_threshold=_get_float(
             "SEMANTIC_SIMILARITY_THRESHOLD",
-            0.97,
+            0.85,
+            dotenv,
+            min_value=0.0,
+            max_value=1.0,
+        ),
+        semantic_rerank_enabled=_get_bool("SEMANTIC_RERANK_ENABLED", True, dotenv),
+        semantic_rerank_threshold=_get_float(
+            "SEMANTIC_RERANK_THRESHOLD",
+            0.65,
             dotenv,
             min_value=0.0,
             max_value=1.0,

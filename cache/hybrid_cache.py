@@ -125,6 +125,95 @@ def _parse_ft_search_top1(response: Any) -> tuple[str | None, dict[str, str]] | 
     return None
 
 
+def _parse_ft_search_topk(
+    response: Any,
+) -> list[tuple[str | None, dict[str, str]]]:
+    """Parse all returned ``(doc_key, fields)`` from Redis ``FT.SEARCH`` (RESP2 and RESP3)."""
+    out: list[tuple[str | None, dict[str, str]]] = []
+    if not response:
+        return out
+
+    if isinstance(response, dict):
+        results = response.get(b"results") or response.get("results") or []
+        for item in results:
+            doc_key = _decode_str(item.get(b"id") or item.get("id") or "") or None
+            attrs = item.get(b"extra_attributes") or item.get("extra_attributes") or {}
+            if isinstance(attrs, dict) and attrs:
+                out.append(
+                    (doc_key, {_decode_str(k): _decode_str(v) for k, v in attrs.items()})
+                )
+        return out
+
+    if isinstance(response, (list, tuple)) and len(response) >= 3:
+        try:
+            total = int(response[0])
+        except (TypeError, ValueError):
+            return out
+        if total < 1:
+            return out
+        for i in range(1, len(response) - 1, 2):
+            doc_key = _decode_str(response[i]) or None
+            raw_fields = response[i + 1]
+            if isinstance(raw_fields, dict):
+                out.append(
+                    (doc_key, {_decode_str(k): _decode_str(v) for k, v in raw_fields.items()})
+                )
+            elif isinstance(raw_fields, (list, tuple)):
+                parsed: dict[str, str] = {}
+                for j in range(0, len(raw_fields) - 1, 2):
+                    parsed[_decode_str(raw_fields[j])] = _decode_str(raw_fields[j + 1])
+                if parsed:
+                    out.append((doc_key, parsed))
+    return out
+
+
+_OPPOSITE_TERM_GROUPS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"ngày thường|trong tuần|ngày trong tuần"),
+        re.compile(r"cuối tuần|chủ nhật|thứ 7|thứ bảy|ngày lễ|ngày tết"),
+    ),
+    (
+        re.compile(r"mưa phùn|mưa nhẹ|mưa nhỏ|ngại ướt|vẫn đá bình thường|vẫn sử dụng bình thường"),
+        re.compile(r"mưa to|mưa lớn|sấm sét|giông bão|ngập úng|ngập lụt|mưa ngập"),
+    ),
+    (
+        re.compile(r"trước giờ"),
+        re.compile(r"quá giờ|đánh thêm|chơi thêm"),
+    ),
+)
+_UNIT_NUM_RES: dict[str, re.Pattern[str]] = {
+    "hour": re.compile(r"(\d+)\s*(?:giờ|tiếng)\b"),
+    "day": re.compile(r"(\d+)\s*ngày\b"),
+    "percent": re.compile(r"(\d+)\s*%"),
+}
+_MINUTE_RE = re.compile(r"(\d+)\s*phút\b")
+_MINUTE_BOUND_RE = re.compile(r"(?:hơn|quá|trên)\s*(\d+)\s*phút\b")
+
+
+def _has_semantic_conflict(q1: str, q2: str) -> bool:
+    """Fast guard rejecting L2 candidates whose key conditions or figures contradict each other."""
+    a, b = normalize_query(q1), normalize_query(q2)
+    for left, right in _OPPOSITE_TERM_GROUPS:
+        if (left.search(a) and right.search(b)) or (right.search(a) and left.search(b)):
+            return True
+
+    for pat in _UNIT_NUM_RES.values():
+        sa, sb = set(pat.findall(a)), set(pat.findall(b))
+        if sa and sb and sa != sb:
+            return True
+
+    ma, mb = set(_MINUTE_RE.findall(a)), set(_MINUTE_RE.findall(b))
+    if ma and mb and ma != mb:
+        bound_a = _MINUTE_BOUND_RE.search(a)
+        bound_b = _MINUTE_BOUND_RE.search(b)
+        if bound_a and all(int(x) > int(bound_a.group(1)) for x in mb):
+            return False
+        if bound_b and all(int(x) > int(bound_b.group(1)) for x in ma):
+            return False
+        return True
+    return False
+
+
 def _extract_ft_info_fields(info: Any) -> set[str]:
     """Extract indexed attribute names from ``FT.INFO`` (supports RESP3 dict & RESP2 list)."""
     raw_attrs: Any = None
@@ -193,10 +282,13 @@ class HybridResponseCache:
         *,
         redis_client: redis.Redis | None = None,
         embedder: Any | None = None,
+        reranker: Any | None = None,
     ) -> None:
         self.config = config or load_cache_config()
         self._client = redis_client or self._build_client(self.config)
         self._embedder = embedder
+        self._custom_embedder = embedder is not None
+        self._reranker = reranker
         self._index_lock = threading.Lock()
         self._index_ready = False
         self._semantic_degraded = False
@@ -327,6 +419,41 @@ class HybridResponseCache:
 
             self._embedder = get_embedder()
         return self._embedder
+
+    def _should_use_reranker(self) -> bool:
+        if not self.config.semantic_rerank_enabled:
+            return False
+        # Injected mock embedders (unit tests) skip Jina unless a reranker is explicitly injected.
+        return self._reranker is not None or not self._custom_embedder
+
+    def _get_reranker(self) -> Any:
+        if self._reranker is None:
+            from functions.knowledge.models.reranker import get_reranker
+
+            self._reranker = get_reranker()
+        return self._reranker
+
+    def _verify_candidate(
+        self, raw_query: str, normalized: str, matched_query: str
+    ) -> bool:
+        """Symmetric Jina verification: min(score(q, c), score(c, q)) >= threshold."""
+        matched_norm = normalize_query(matched_query)
+        if not matched_norm:
+            return False
+        if _has_semantic_conflict(normalized, matched_norm):
+            return False
+        if not self._should_use_reranker():
+            return True
+        q_text = raw_query.strip() or normalized
+        c_text = matched_query.strip() or matched_norm
+        try:
+            rr = self._get_reranker()
+            fwd = float(rr.score_pairs(q_text, [c_text])[0])
+            rev = float(rr.score_pairs(c_text, [q_text])[0])
+        except Exception as exc:
+            logger.warning("L2 reranker verification failed; rejecting candidate: %s", exc)
+            return False
+        return min(fwd, rev) >= self.config.semantic_rerank_threshold
 
     def _embed_query_bytes(self, text: str) -> bytes | None:
         try:
@@ -517,7 +644,11 @@ class HybridResponseCache:
         return f"(@version:{{{ver}}} @audience:{{chung|khach_hang}})"
 
     def _get_semantic(
-        self, normalized: str, audience: str, scope: str | None = None
+        self,
+        raw_query: str,
+        normalized: str,
+        audience: str,
+        scope: str | None = None,
     ) -> tuple[str | None, list[str] | None, str | None, float | None, bytes | None]:
         if not self.semantic_enabled or self.circuit_open or not self._ensure_semantic_index():
             return None, None, None, None, None
@@ -527,78 +658,98 @@ class HybridResponseCache:
             return None, None, None, None, None
 
         pre_filter = self._build_semantic_filter(audience, scope=scope)
-        knn_query = f"{pre_filter}=>[KNN 1 @embedding $vec AS score]"
+        knn_query = f"{pre_filter}=>[KNN 3 @embedding $vec AS score]"
 
         timeout_ms = str(max(50, int(self.config.socket_timeout * 1000)))
-        try:
-            raw_res = self._client.execute_command(
-                "FT.SEARCH",
-                self.config.semantic_index_name,
-                knn_query,
-                "PARAMS",
-                "2",
-                "vec",
-                vec_bytes,
-                "RETURN",
-                "5",
-                "query",
-                "answer",
-                "sources",
-                "audience",
-                "score",
-                "SORTBY",
-                "score",
-                "ASC",
-                "TIMEOUT",
-                timeout_ms,
-                "DIALECT",
-                "2",
-            )
-        except redis.ResponseError as exc:
-            msg = str(exc).lower()
-            if "no such index" in msg:
-                with self._index_lock:
-                    self._index_ready = False
+        raw_res = None
+        for attempt in range(2):
+            try:
+                raw_res = self._client.execute_command(
+                    "FT.SEARCH",
+                    self.config.semantic_index_name,
+                    knn_query,
+                    "PARAMS",
+                    "2",
+                    "vec",
+                    vec_bytes,
+                    "RETURN",
+                    "5",
+                    "query",
+                    "answer",
+                    "sources",
+                    "audience",
+                    "score",
+                    "SORTBY",
+                    "score",
+                    "ASC",
+                    "TIMEOUT",
+                    timeout_ms,
+                    "DIALECT",
+                    "2",
+                )
+                break
+            except redis.ResponseError as exc:
+                msg = str(exc).lower()
+                missing_idx = (
+                    "no such index" in msg
+                    or "index not found" in msg
+                    or "search_index_not_found" in msg
+                )
+                if missing_idx:
+                    with self._index_lock:
+                        self._index_ready = False
+                    if attempt == 0 and self._ensure_semantic_index():
+                        logger.info(
+                            "Redis L2 index '%s' was missing (e.g. FLUSHDB/restart); recreated and retrying search.",
+                            self.config.semantic_index_name,
+                        )
+                        continue
+                    return None, None, None, None, vec_bytes
+                self._semantic_degraded = True
+                logger.warning(
+                    "Redis L2 FT.SEARCH error (%s); degrading cache to L1-only.", exc
+                )
                 return None, None, None, None, vec_bytes
-            self._semantic_degraded = True
-            logger.warning(
-                "Redis L2 FT.SEARCH error (%s); degrading cache to L1-only.", exc
-            )
-            return None, None, None, None, vec_bytes
-        except redis.RedisError as exc:
-            self._handle_redis_error("L2 GET", exc)
-            return None, None, None, None, vec_bytes
+            except redis.RedisError as exc:
+                self._handle_redis_error("L2 GET", exc)
+                return None, None, None, None, vec_bytes
 
-        parsed = _parse_ft_search_top1(raw_res)
-        if not parsed:
-            return None, None, None, None, vec_bytes
-        doc_key, doc = parsed
-
-        # Defensive audience mismatch guard (strictly isolate chu_san from chung/khach_hang)
-        doc_audience = doc.get("audience", "chung") or "chung"
-        if (audience == "chu_san") != (doc_audience == "chu_san"):
-            return None, None, None, None, vec_bytes
-        if audience != "chung" and doc_audience != "chung" and audience != doc_audience:
+        candidates = _parse_ft_search_topk(raw_res)
+        if not candidates:
             return None, None, None, None, vec_bytes
 
-        try:
-            cosine_distance = float(doc["score"])
-        except (KeyError, TypeError, ValueError):
-            return None, None, None, None, vec_bytes
+        best_similarity: float | None = None
+        for doc_key, doc in candidates:
+            doc_audience = doc.get("audience", "chung") or "chung"
+            if (audience == "chu_san") != (doc_audience == "chu_san"):
+                continue
+            if audience != "chung" and doc_audience != "chung" and audience != doc_audience:
+                continue
 
-        similarity = 1.0 - cosine_distance
-        if similarity < self.config.semantic_similarity_threshold:
-            return None, None, None, similarity, vec_bytes
+            try:
+                cosine_distance = float(doc["score"])
+            except (KeyError, TypeError, ValueError):
+                continue
 
-        answer = doc.get("answer", "").strip()
-        if not answer:
-            return None, None, None, similarity, vec_bytes
+            similarity = 1.0 - cosine_distance
+            if best_similarity is None or similarity > best_similarity:
+                best_similarity = similarity
+            if similarity < self.config.semantic_similarity_threshold:
+                continue
 
-        if doc_key:
-            self._refresh_ttl(doc_key)
-        sources = _parse_sources(doc.get("sources"))
-        matched_query = doc.get("query", "")
-        return answer, sources, matched_query, similarity, vec_bytes
+            answer = doc.get("answer", "").strip()
+            if not answer:
+                continue
+            matched_query = doc.get("query", "")
+            if not self._verify_candidate(raw_query, normalized, matched_query):
+                continue
+
+            if doc_key:
+                self._refresh_ttl(doc_key)
+            sources = _parse_sources(doc.get("sources"))
+            return answer, sources, matched_query, similarity, vec_bytes
+
+        return None, None, None, best_similarity, vec_bytes
 
     def get(self, query: str, *, scope: str | None = None) -> CacheLookupResult:
         """Check L1 Exact -> L2 Semantic cache. Always fails gracefully on Redis errors."""
@@ -644,7 +795,7 @@ class HybridResponseCache:
 
         audience = detect_query_audience(normalized)
         sem_answer, sem_sources, sem_query, similarity, vec_bytes = self._get_semantic(
-            normalized, audience, scope=scope
+            query, normalized, audience, scope=scope
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
         self._inc_stat("total_lookup_ms", latency_ms)

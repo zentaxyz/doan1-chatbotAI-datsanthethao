@@ -328,6 +328,63 @@ def test_l2_semantic_with_real_e5_singleton_reuse(isolated_redis_cache):
     assert miss_res.hit_type == "miss"
 
 
+def test_l2_semantic_conflict_guard():
+    from cache.hybrid_cache import _has_semantic_conflict
+
+    # T1: weekend vs weekday trap -> blocked
+    assert _has_semantic_conflict(
+        "sân golf long biên nếu hủy lịch ngày thường thì cần báo trước tối thiểu mấy giờ",
+        "sân golf long biên nếu hủy lịch cuối tuần thì cần báo trước tối thiểu mấy giờ",
+    )
+    # T2: heavy rain vs light drizzle trap -> blocked
+    assert _has_semantic_conflict(
+        "trời chỉ mưa phùn nhẹ sân vẫn đá bình thường muốn hủy có được hoàn 100% cọc không",
+        "trời đang mưa to sấm sét trước giờ đá tầm 45 phút mình muốn hủy sân có mất cọc không",
+    )
+    # Numeric hour/day mismatch -> blocked
+    assert _has_semantic_conflict(
+        "hủy sân trước 48 giờ có mất cọc không",
+        "hủy sân trước 120 giờ có mất cọc không",
+    )
+    # P3: late >15 mins vs 20 mins (both in late-arrival policy bucket) -> allowed
+    assert not _has_semantic_conflict(
+        "đến sân trễ hơn 15 phút mà không báo trước thì có bị mất lượt không",
+        "nhóm mình lỡ kẹt xe đến muộn 20 phút mà quên không báo trước thì sân có bị hủy không",
+    )
+
+
+def test_l2_jina_verification_gate_blocks_traps(isolated_redis_cache):
+    """Real E5 (0.85) + Jina Reranker symmetric gate (0.65) + conflict guard: 100% precision on traps."""
+    make_cache, _, _, _, _ = isolated_redis_cache
+    cache = make_cache(embedder=None, threshold=0.85)
+
+    q_pending = "Mình vừa chuyển khoản cọc sân xong, app ngân hàng trừ tiền rồi mà trên web vẫn báo chờ xác nhận. Thế là đã giữ được chỗ chưa, lát ra sân bị người khác vào đá mất thì ai chịu?"
+    q_rain = "Trời đang mưa to sấm sét trước giờ đá tầm 45 phút, mình muốn hủy sân thì có bị mất cọc không và bao lâu mới nhận lại được tiền?"
+    q_late = "Nhóm mình lỡ kẹt xe đến muộn 20 phút mà quên không báo trước thì sân có bị hủy hay nhường cho đội khác không?"
+    q_comm = "Khách đặt sân qua web nhưng đến nơi họ trả tiền mặt trực tiếp cho tôi thì tôi có phải trả hoa hồng cho ALObooking không? Và chu kỳ đối soát tiền của nền tảng là ngày nào, bao lâu thì tôi nhận được tiền?"
+
+    assert cache.set(q_pending, "Đơn ở trạng thái chờ xác nhận chưa đảm bảo giữ chỗ.", ["- KH.pdf"])
+    assert cache.set(q_rain, "Mưa lớn sấm sét được hoàn/bảo lưu 3-7 ngày làm việc.", ["- KH.pdf"])
+    assert cache.set(q_late, "Đến muộn quá 15 phút không báo trước có thể bị hủy.", ["- KH.pdf"])
+    assert cache.set(q_comm, "Phải trả hoa hồng; đối soát ngày 15 hàng tháng.", ["- CS.pdf"])
+
+    # Real paraphrases -> L2 HIT
+    p1 = cache.get("Chuyển tiền cọc qua ngân hàng báo thành công rồi nhưng web vẫn hiện pending thì sân đã giữ cho mình chưa?")
+    assert p1.hit is True and p1.hit_type == "semantic"
+    assert "chờ xác nhận" in (p1.answer or "")
+
+    p3 = cache.get("Đến sân trễ hơn 15 phút mà không báo trước thì có bị mất lượt không?")
+    assert p3.hit is True and p3.hit_type == "semantic"
+    assert "15 phút" in (p3.answer or "")
+
+    # Traps -> MUST MISS (0 false positives)
+    t2 = cache.get("Trời chỉ mưa phùn nhẹ, sân vẫn đá bình thường nhưng đội mình ngại ướt muốn hủy thì có được hoàn 100% cọc không?")
+    assert t2.hit is False
+
+    t3 = cache.get("Nếu chủ sân muốn khiếu nại số liệu bảng đối soát bị sai thì có thời hạn bao nhiêu ngày?")
+    assert t3.hit is False
+
+
 # --------------------------------------------------------------------------- #
 # 3. Block caching of dynamic SQL tools & mixed RAG+SQL turns
 # --------------------------------------------------------------------------- #
