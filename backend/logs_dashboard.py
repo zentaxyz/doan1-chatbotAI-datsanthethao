@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 
-from utils.telemetry import DEFAULT_LOGS_DIR, _VN_TZ
+from utils.telemetry import DEFAULT_LOGS_DIR, _VN_TZ, get_aggregator
 
 router = APIRouter(tags=["telemetry-dashboard"])
 
@@ -51,6 +51,7 @@ def view_logs_dashboard(request: Request) -> HTMLResponse:
 @router.get("/api/logs/dates")
 def list_log_dates(request: Request) -> dict[str, list[str]]:
     _require_access(request)
+    get_aggregator().flush_reports()
     if not DEFAULT_LOGS_DIR.is_dir():
         return {"dates": []}
     dates = sorted(
@@ -76,6 +77,7 @@ def get_log_data(
             status_code=400, detail="Invalid date format (expected YYYY-MM-DD)."
         )
 
+    get_aggregator().flush_reports()
     json_path = DEFAULT_LOGS_DIR / f"summary_{target_date}.json"
     if not json_path.is_file():
         return {"date": target_date, "summary": None, "turns": []}

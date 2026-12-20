@@ -6,7 +6,6 @@ const roleSelect = document.getElementById("roleSelect");
 const adminRoleOption = document.getElementById("adminRoleOption");
 const customerIdInput = document.getElementById("customerIdInput");
 const ownerIdInput = document.getElementById("ownerIdInput");
-const adminAuthBtn = document.getElementById("adminAuthBtn");
 const adminLoginModal = document.getElementById("adminLoginModal");
 const adminUsernameInput = document.getElementById("adminUsername");
 const adminPasswordInput = document.getElementById("adminPassword");
@@ -389,20 +388,9 @@ function syncRoleUI() {
     ownerIdInput.value = "MCS01";
   }
 
-  if (adminSession) {
-  adminRoleOption.textContent = `${adminSession.quyen} (${adminSession.ma_admin})`;
-  if (adminAuthBtn) {
-    adminAuthBtn.textContent = `Đăng xuất (${adminSession.ma_admin})`;
-    adminAuthBtn.classList.add("logged-in");
-  }
-} else {
-  adminRoleOption.textContent = "Quản trị (Admin)";
-  if (adminAuthBtn) {
-    adminAuthBtn.textContent = "Đăng nhập Admin";
-    adminAuthBtn.classList.remove("logged-in");
-  }
-}
-
+  adminRoleOption.textContent = adminSession
+    ? `${adminSession.quyen} (${adminSession.ma_admin})`
+    : "Quản trị (Admin)";
 }
 
 function openAdminLoginModal() {
@@ -419,25 +407,6 @@ function closeAdminLoginModal() {
     roleSelect.value = previousRole === "admin" ? "guest" : previousRole;
     syncRoleUI();
   }
-}
-
-async function handleAdminAuthClick() {
-  if (!adminSession) {
-    openAdminLoginModal();
-    return;
-  }
-  try {
-    await fetch("/api/auth/logout", { method: "POST" });
-  } catch (err) {
-    // Ignore network error during local logout cleanup
-  }
-  adminSession = null;
-  if (roleSelect.value === "admin") {
-    roleSelect.value = "guest";
-    previousRole = "guest";
-  }
-  syncRoleUI();
-  clearChat("Đã đăng xuất tài khoản Admin — lịch sử hội thoại đã được làm mới.");
 }
 
 async function submitAdminLogin(e) {
@@ -567,10 +536,6 @@ function setBusyState(busy) {
   roleSelect.disabled = busy;
   customerIdInput.disabled = busy;
   ownerIdInput.disabled = busy;
-  if (adminAuthBtn) {
-  adminAuthBtn.disabled = busy;
-}
-
 }
 
 function sendQuickQuestion(question) {
@@ -1040,11 +1005,6 @@ function syncHeaderAuthState() {
 }
 
 async function initAuthState() {
-  const managerRoleSelect = document.getElementById("authManagerRole");
-  if (managerRoleSelect) {
-    managerRoleSelect.addEventListener("change", syncAuthInputTypes);
-  }
-
   await restoreAdminSession();
   if (adminSession) {
     const adminUser = {
