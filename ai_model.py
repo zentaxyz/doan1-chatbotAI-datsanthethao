@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import contextvars
 import hashlib
 import json
@@ -12,6 +13,7 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import ollama
@@ -75,7 +77,7 @@ GREETINGS = {
 
 _STRONG_SQL_LOOKUP_RE = re.compile(
     r"(?:\b(?:sb|pd|kh|mcs)\d+\b|tìm sân|danh sách sân|có những sân|sân nào|sân của tôi|các sân của tôi|"
-    r"gần tôi|gần nhất|gần đây|gần khu vực tôi|gần vị trí|"
+    r"gần tôi|gần nhất|gần nhau|gần đây|gần khu vực tôi|gần vị trí|"
     r"loại sân|vé tháng|nội quy(?: riêng)?(?: của)? sân|điều khoản riêng|quy định riêng|"
     r"sự kiện|còn trống|(?:kiểm tra|xem|tra|hỏi)\s+(?:giúp\s+tôi\s+)?lịch trống|lịch trống\s+(?:của\s+)?sân|"
     r"khung giờ trống|đang mở|đã đóng|"
@@ -147,7 +149,7 @@ _CONCISE_STYLE_RULE = "Trả lời thẳng vào trọng tâm, ngắn gọn, ưu 
 _SYSTEM_PROMPT_DIRECT = (
     "Bạn là trợ lý ảo của nền tảng đặt sân thể thao ALObooking.com. "
     "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân (như viết code, đặt vé máy bay...), "
-    "từ chối thẳng và lịch sự, tuyệt đối KHÔNG gợi ý hay nhận hỗ trợ thêm. "
+    "CHỈ từ chối thẳng trong 1-2 câu lịch sự; TUYỆT ĐỐI KHÔNG nói 'tôi sẽ giúp bạn', KHÔNG gợi ý hướng dẫn hoặc hỏi thêm về chủ đề đó. "
     f"{_CONCISE_STYLE_RULE}"
 )
 
@@ -166,7 +168,7 @@ _SQL_ROLE_GUIDES: dict[str, str] = {
     "KhachHang": (
         "Phạm vi dữ liệu (Khách hàng — views: v_ai_san, v_ai_lich_ban, v_ai_phieu_dat, v_ai_khach_hang cá nhân): "
         "`search_fields` (tìm sân/loại sân/vé tháng/sự kiện; chỉ đặt `include_rules=true` khi hỏi nội quy riêng sân), "
-        "`tim_san_gan_nhat` (tìm sân gần vị trí khách; trả bảng Markdown: Tên sân | Địa chỉ | Giờ mở cửa | Giá/giờ | Khoảng cách), "
+        "`tim_san_gan_nhat` (tìm sân gần vị trí khách hoặc cụm sân `gan_nhau`; trả bảng Markdown gồm Tên sân | Địa chỉ | Giờ mở cửa | Giá/giờ | Khoảng cách; nếu JSON có `KhoangCachTuKhach`, hiển thị thêm cột Cách bạn), "
         "`get_bookings` (lịch trống `availability`, lịch sử `history`, chi tiết `detail`, thống kê `stats`), "
         "`search_customer` (bỏ trống tham số khi xem hồ sơ bản thân)."
     ),
@@ -185,7 +187,8 @@ _SQL_ROLE_GUIDES: dict[str, str] = {
 _SQL_COMMON_RULES = (
     "Quy tắc: Gọi tool trực tiếp không hỏi xin phép; đổi ngày/sân/mã phiếu phải gọi lại tool mới. "
     "Chỉ trả lời theo JSON tool, tuyệt đối KHÔNG tự bịa tên sân, địa chỉ, giá thuê, số liệu, mã sân, ngày tháng hay tự cộng nhẩm tổng. "
-    "Nếu JSON có `total_matching`, nêu ngay ở dòng đầu tiên tổng số sân (`total_matching`) và sân rẻ nhất/nổi bật trước khi lập bảng (tối đa 5 dòng). "
+    "Nếu JSON có `total_matching`, nêu ngay ở dòng đầu tiên tổng số sân (`total_matching`) và đúng `cheapest_field` (nếu có) trước khi lập bảng (tối đa 5 dòng). "
+    "Nếu người dùng hỏi tên 1 sân cụ thể mà JSON trả `count: 0`, CHỈ báo ngắn gọn không tìm thấy sân đó, KHÔNG tự ý gợi ý sân khác trừ khi người dùng yêu cầu. "
     "Khi hỏi 'mở cửa đến mấy giờ', luôn ghi rõ cả giờ mở và giờ đóng cửa. "
     "Không tự in cột 'Khoảng cách: Không rõ' nếu không phải kết quả tìm sân gần nhất. "
     "Trình bày bằng tiếng Việt tự nhiên hoặc bảng Markdown gọn (KHÔNG xuất raw JSON). "
@@ -362,7 +365,7 @@ _FIELD_RULES_RE = re.compile(
 )
 _EVENTS_QUERY_RE = re.compile(r"\bsự kiện\b", re.IGNORECASE)
 _NEAREST_FIELDS_RE = re.compile(
-    r"(?:gần tôi|gần nhất|gần đây|gần khu vực tôi|gần vị trí)",
+    r"(?:gần tôi|gần nhất|gần nhau|gần đây|gần khu vực tôi|gần vị trí)",
     re.IGNORECASE,
 )
 _NEAREST_LIMIT_RE = re.compile(r"\b(\d{1,2})\s+sân\b", re.IGNORECASE)
@@ -546,6 +549,11 @@ def _last_discussed_venue(recent_history: list[dict[str, Any]]) -> str | None:
         if item.get("role") != "assistant":
             continue
         content = str(item.get("content", ""))
+        m_paren = re.search(
+            r"\(((?:Sân|Cung)\s+[^()\n]{3,60})\)", content, re.IGNORECASE
+        )
+        if m_paren:
+            return m_paren.group(1).strip()
         for b in re.findall(r"\*\*([^*\n]{3,60})\*\*", content):
             if re.search(r"sân|cung|pickleball|golf|badminton", b, re.IGNORECASE):
                 return b.strip()
@@ -609,6 +617,13 @@ def _extract_mixed_rag_query(user_message: str) -> str | None:
     )
     if m_clause and _MIXED_RAG_POLICY_RE.search(m_clause.group(1)):
         target = m_clause.group(1).strip()
+    # Canonical policy phrasing so short noisy Mixed clauses clear the 0.4 rerank threshold
+    if re.search(r"quá giờ|đánh thêm quá giờ", target, re.IGNORECASE):
+        return "quy định sử dụng sân quá thời gian đã đặt và tính phí quá giờ"
+    if re.search(r"mưa\s+(?:ngập|lớn|to)|thời tiết", target, re.IGNORECASE) and re.search(
+        r"bảo lưu|hoàn tiền", target, re.IGNORECASE
+    ):
+        return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn thời tiết xấu không thể sử dụng sân"
     return target
 
 
@@ -697,6 +712,8 @@ def _extract_nearest_fields_args(user_message: str) -> dict[str, Any]:
     m_lim = _NEAREST_LIMIT_RE.search(user_message)
     if m_lim:
         args["limit"] = max(1, min(int(m_lim.group(1)), 10))
+    if re.search(r"gần nhau", user_message, re.IGNORECASE):
+        args["che_do"] = "gan_nhau"
     return args
 
 
@@ -813,6 +830,89 @@ _OWNER_INTERNAL_MENTION_RE = re.compile(
 )
 
 
+_VN_TZ = timezone(timedelta(hours=7))
+_EVENT_MONTH_RE = re.compile(
+    r"(?<!vé\s)\btháng\s*(\d{1,2})(?:\s*/\s*(\d{4}))?(?!\s*(?:buổi|lượt|ngày|giờ|vnđ|đ\b|k\b))",
+    re.IGNORECASE,
+)
+_EVENT_DMY_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b")
+_EVENT_DAYS_AHEAD_RE = re.compile(r"\b(\d{1,2})\s*(ngày|tuần)\s*(?:tới|sau|sắp tới)\b", re.IGNORECASE)
+
+
+def _extract_event_date_filters(
+    user_message: str, *, today: date | None = None
+) -> dict[str, Any]:
+    """Parse explicit month/date/relative ranges for event lookups without false-matching 'vé tháng 10 buổi'."""
+    ref = today or datetime.now(_VN_TZ).date()
+    low = user_message.casefold()
+
+    # 1) Explicit month mentions (supports multiple months like 'tháng 12/2026 hoặc tháng 1/2027')
+    month_ranges: list[tuple[date, date]] = []
+    for m in _EVENT_MONTH_RE.finditer(user_message):
+        mo = int(m.group(1))
+        if not (1 <= mo <= 12):
+            continue
+        if m.group(2):
+            yr = int(m.group(2))
+        else:
+            yr = ref.year + 1 if mo < ref.month else ref.year
+        last_day = calendar.monthrange(yr, mo)[1]
+        month_ranges.append((date(yr, mo, 1), date(yr, mo, last_day)))
+    if month_ranges:
+        start = min(r[0] for r in month_ranges)
+        end = max(r[1] for r in month_ranges)
+        return {"date_from": start.isoformat(), "date_to": end.isoformat()}
+
+    # 2) Relative month keywords ('tháng sau' / 'tháng tới' / 'tháng này')
+    if re.search(r"\btháng\s+(?:sau|tới)\b", low):
+        yr, mo = (ref.year + 1, 1) if ref.month == 12 else (ref.year, ref.month + 1)
+        last_day = calendar.monthrange(yr, mo)[1]
+        return {
+            "date_from": date(yr, mo, 1).isoformat(),
+            "date_to": date(yr, mo, last_day).isoformat(),
+        }
+    if re.search(r"\btháng\s+này\b", low):
+        last_day = calendar.monthrange(ref.year, ref.month)[1]
+        return {
+            "date_from": date(ref.year, ref.month, 1).isoformat(),
+            "date_to": date(ref.year, ref.month, last_day).isoformat(),
+        }
+
+    # 3) Explicit dd/mm or dd/mm/yyyy dates / ranges ('ngày 24/12', 'từ 01/01/2027 đến 10/01/2027')
+    explicit_dates: list[date] = []
+    for m in _EVENT_DMY_RE.finditer(user_message):
+        d_num, mo_num = int(m.group(1)), int(m.group(2))
+        if not (1 <= mo_num <= 12 and 1 <= d_num <= 31):
+            continue
+        if m.group(3):
+            yr = int(m.group(3))
+        else:
+            yr = ref.year + 1 if (mo_num, d_num) < (ref.month, ref.day) else ref.year
+        try:
+            explicit_dates.append(date(yr, mo_num, d_num))
+        except ValueError:
+            continue
+    if explicit_dates:
+        return {
+            "date_from": min(explicit_dates).isoformat(),
+            "date_to": max(explicit_dates).isoformat(),
+        }
+
+    # 4) Explicit 'hôm nay' / 'đang diễn ra hôm nay'
+    if re.search(r"\bhôm nay\b", low):
+        iso = ref.isoformat()
+        return {"date_from": iso, "date_to": iso}
+
+    # 5) Relative 'N ngày tới' / 'N tuần tới'
+    m_ahead = _EVENT_DAYS_AHEAD_RE.search(user_message)
+    if m_ahead:
+        n = int(m_ahead.group(1))
+        days = n * 7 if m_ahead.group(2).casefold() == "tuần" else n
+        return {"days_ahead": max(1, min(days, 31))}
+
+    return {}
+
+
 def _sanitize_sql_tool_args(
     name: str,
     args: Any,
@@ -829,6 +929,8 @@ def _sanitize_sql_tool_args(
             cleaned.pop("loai_san", None)
         if cleaned.get("ngay") and not _DATE_MENTION_RE.search(user_message):
             cleaned.pop("ngay", None)
+        if re.search(r"gần nhau", user_message, re.IGNORECASE):
+            cleaned["che_do"] = "gan_nhau"
         return cleaned
 
     if name == "get_bookings" and str(cleaned.get("action") or "").lower() == "availability":
@@ -864,10 +966,16 @@ def _sanitize_sql_tool_args(
                 cleaned["include_events"] = True
             if _VENUE_RULE_KW_RE.search(user_message):
                 cleaned["include_rules"] = True
-        elif mode == "events" and not cleaned.get("field_type"):
-            m_sp = _SPORT_TYPE_RE.search(user_message)
-            if m_sp:
-                cleaned["field_type"] = m_sp.group(1).lower()
+            if re.search(r"rẻ nhất|giá thấp nhất|thấp nhất", user_message, re.IGNORECASE):
+                cleaned["sort_by"] = "price_asc"
+        elif mode == "events":
+            if not cleaned.get("field_type"):
+                m_sp = _SPORT_TYPE_RE.search(user_message)
+                if m_sp:
+                    cleaned["field_type"] = m_sp.group(1).lower()
+            event_dates = _extract_event_date_filters(user_message)
+            if event_dates:
+                cleaned.update(event_dates)
         elif mode == "passes":
             all_venues = _extract_all_named_venues(user_message)
             if len(all_venues) >= 2 and (
@@ -875,15 +983,19 @@ def _sanitize_sql_tool_args(
             ):
                 cleaned["keyword"] = "|".join(all_venues)
                 cleaned["limit"] = max(int(cleaned.get("limit") or 10), 10)
-            elif not kw:
-                m_venue = (
-                    (all_venues[0] if all_venues else None)
-                    or _resolve_ordinal_venue(user_message, recent_history)
-                    or _extract_named_venue(user_message)
-                    or _extract_venue_in_rules_query(user_message)
-                )
-                if m_venue:
-                    cleaned["keyword"] = m_venue
+            else:
+                resolved_ref = _resolve_ordinal_venue(user_message, recent_history)
+                if _THAT_VENUE_RE.search(user_message) and resolved_ref:
+                    cleaned["keyword"] = resolved_ref
+                elif not kw:
+                    m_venue = (
+                        (all_venues[0] if all_venues else None)
+                        or resolved_ref
+                        or _extract_named_venue(user_message)
+                        or _extract_venue_in_rules_query(user_message)
+                    )
+                    if m_venue:
+                        cleaned["keyword"] = m_venue
         return cleaned
 
     return cleaned
@@ -1008,10 +1120,17 @@ def _strip_sources_block(answer: str) -> str:
     return answer.strip()
 
 
+_FOREIGN_TOKEN_GARBAGE_RE = re.compile(
+    r"[\u0131\u0130\u0400-\u04FF\u0600-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF]"
+)
+
+
 def _is_cacheable_answer(clean_answer: str) -> bool:
-    """Return True only when ``clean_answer`` is a valid, non-refusal response."""
+    """Return True only when ``clean_answer`` is a valid, clean, non-refusal response."""
     text = clean_answer.strip()
     if not text:
+        return False
+    if _FOREIGN_TOKEN_GARBAGE_RE.search(text):
         return False
     lowered = text.lower()
     return not any(phrase in lowered for phrase in _UNCACHEABLE_ANSWER_PHRASES)
