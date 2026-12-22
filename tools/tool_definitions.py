@@ -73,6 +73,19 @@ SEARCH_FIELDS_TOOL = {
                     "type": "integer",
                     "description": "Số ngày tới cho mode='events' (mặc định 7, tối đa 31).",
                 },
+                "date_from": {
+                    "type": "string",
+                    "description": "Ngày bắt đầu (YYYY-MM-DD) cho mode='events'.",
+                },
+                "date_to": {
+                    "type": "string",
+                    "description": "Ngày kết thúc (YYYY-MM-DD) cho mode='events'.",
+                },
+                "sort_by": {
+                    "type": "string",
+                    "enum": ["price_asc"],
+                    "description": "Sắp xếp kết quả ('price_asc' khi hỏi sân rẻ nhất).",
+                },
                 "limit": {
                     "type": "integer",
                     "description": "Số kết quả tối đa (mặc định 5, tối đa 10).",
@@ -227,6 +240,11 @@ TIM_SAN_GAN_NHAT_TOOL = {
                 "limit": {
                     "type": "integer",
                     "description": "Số sân gần nhất (mặc định 5, tối đa 10).",
+                },
+                "che_do": {
+                    "type": "string",
+                    "enum": ["gan_toi", "gan_nhau"],
+                    "description": "Mặc định 'gan_toi' (gần vị trí khách); dùng 'gan_nhau' khi hỏi cụm sân nằm sát nhau nhất.",
                 },
             },
         },
