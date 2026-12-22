@@ -293,6 +293,9 @@ def _handle_search_fields(
             "include_rules",
             "include_events",
             "days_ahead",
+            "date_from",
+            "date_to",
+            "sort_by",
             "limit",
         },
     )
@@ -338,10 +341,14 @@ def _handle_search_fields(
             clamp=True,
         )
         ev_field_type = _clean_str(args.get("field_type"), field_name="field_type")
+        ev_date_from = _clean_str(args.get("date_from"), field_name="date_from")
+        ev_date_to = _clean_str(args.get("date_to"), field_name="date_to")
         events = get_upcoming_events(
             field_keyword=keyword,
             field_type=ev_field_type,
             days_ahead=days_ahead or DEFAULT_UPCOMING_DAYS,
+            date_from=ev_date_from,
+            date_to=ev_date_to,
             limit=limit or DEFAULT_LIMIT,
             db_path=db_path,
         )
@@ -356,6 +363,7 @@ def _handle_search_fields(
     include_events = _parse_bool(
         args.get("include_events"), field_name="include_events", default=False
     )
+    sort_by = _clean_str(args.get("sort_by"), field_name="sort_by")
 
     rows = search_fields(
         keyword=keyword,
@@ -364,6 +372,7 @@ def _handle_search_fields(
         status=status,
         include_rules=include_rules,
         include_events=include_events,
+        sort_by=sort_by,
         limit=limit or DEFAULT_LIMIT,
         db_path=db_path,
     )
@@ -372,17 +381,22 @@ def _handle_search_fields(
         tm = item.pop("_TotalMatching", None)
         if isinstance(tm, int) and tm > total_matching:
             total_matching = tm
+    payload: dict[str, Any] = {
+        "ok": True,
+        "count": len(rows),
+        "data": rows,
+    }
     if total_matching > len(rows):
-        return json.dumps(
-            {
-                "ok": True,
-                "count": len(rows),
-                "total_matching": total_matching,
-                "data": rows,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        payload["total_matching"] = total_matching
+    if str(sort_by or "").lower() == "price_asc" and rows:
+        top = rows[0]
+        if top.get("GiaTheoGio") is not None:
+            payload["cheapest_field"] = {
+                "TenSan": top.get("TenSan"),
+                "GiaTheoGio": top.get("GiaTheoGio"),
+            }
+    if len(payload) > 3:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return _json_ok(rows, len(rows))
 
 
@@ -764,13 +778,16 @@ def _handle_tim_san_gan_nhat(
 
     _reject_unknown_args(
         args,
-        {"dich_vu", "loai_san", "ngay", "gio_bat_dau", "gio_ket_thuc", "limit"},
+        {"dich_vu", "loai_san", "ngay", "gio_bat_dau", "gio_ket_thuc", "che_do", "limit"},
     )
     dich_vu = _clean_str(args.get("dich_vu"), field_name="dich_vu")
     loai_san = _clean_str(args.get("loai_san"), field_name="loai_san")
     ngay = _parse_date(args.get("ngay"), field_name="ngay")
     gio_bat_dau = _parse_time_hhmm(args.get("gio_bat_dau"), field_name="gio_bat_dau")
     gio_ket_thuc = _parse_time_hhmm(args.get("gio_ket_thuc"), field_name="gio_ket_thuc")
+    che_do = (_clean_str(args.get("che_do"), field_name="che_do") or "gan_toi").lower()
+    if che_do not in {"gan_toi", "gan_nhau"}:
+        return _json_error("Tham số 'che_do' phải là 'gan_toi' hoặc 'gan_nhau'.")
     limit = _parse_int(
         args.get("limit"),
         field_name="limit",
@@ -787,6 +804,7 @@ def _handle_tim_san_gan_nhat(
         ngay=ngay,
         gio_bat_dau=gio_bat_dau,
         gio_ket_thuc=gio_ket_thuc,
+        che_do=che_do,
         limit=limit or DEFAULT_LIMIT,
         db_path=db_path,
     )
