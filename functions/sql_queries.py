@@ -126,6 +126,7 @@ def search_fields(
     status: str | None = None,
     include_rules: bool = False,
     include_events: bool = False,
+    sort_by: str | None = None,
     limit: int = DEFAULT_LIMIT,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -144,12 +145,17 @@ def search_fields(
         kw=kw, ftype=ftype, max_price=max_price, st=st
     )
     where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    order_sql = (
+        "ORDER BY CASE WHEN GiaTheoGio IS NULL THEN 1 ELSE 0 END, GiaTheoGio ASC, MaSan ASC "
+        if str(sort_by or "").strip().lower() == "price_asc"
+        else "ORDER BY MaSan ASC "
+    )
     sql = (
         "SELECT MaSan, TenSan, TenLoaiSan, Diachi, GioBatDau, GioKetThuc, "
         "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang, "
         "COUNT(*) OVER() AS _TotalMatching "
         f"FROM v_ai_san{where_sql} "
-        "ORDER BY MaSan ASC "
+        f"{order_sql}"
         "LIMIT ?"
     )
     params.append(safe_limit)
@@ -570,10 +576,12 @@ def get_upcoming_events(
     field_type: str | None = None,
     days_ahead: int = DEFAULT_UPCOMING_DAYS,
     reference_date: str | date | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = DEFAULT_LIMIT,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve upcoming events within the next ``days_ahead`` days (supports optional ``field_type`` filter)."""
+    """Retrieve upcoming events within ``days_ahead`` or an explicit ``date_from..date_to`` range."""
     safe_limit = _clamp_limit(limit)
     safe_days = max(1, min(int(days_ahead), MAX_UPCOMING_DAYS))
     if isinstance(reference_date, date):
@@ -582,7 +590,18 @@ def get_upcoming_events(
         ref_day = datetime.strptime(reference_date.strip(), "%Y-%m-%d").date()
     else:
         ref_day = datetime.now(_VN_TZ).date()
-    window_end = ref_day + timedelta(days=safe_days)
+    explicit_start = (
+        datetime.strptime(date_from.strip(), "%Y-%m-%d").date()
+        if isinstance(date_from, str) and date_from.strip()
+        else None
+    )
+    explicit_end = (
+        datetime.strptime(date_to.strip(), "%Y-%m-%d").date()
+        if isinstance(date_to, str) and date_to.strip()
+        else None
+    )
+    window_start = explicit_start or ref_day
+    window_end = explicit_end or (ref_day + timedelta(days=safe_days))
 
     kw = _clean_text(field_keyword)
     ftype = normalize_field_type(field_type)
@@ -617,7 +636,7 @@ def get_upcoming_events(
         if resolved is None:
             continue
         start_dt, end_dt = resolved
-        if end_dt < ref_day or start_dt > window_end:
+        if end_dt < window_start or start_dt > window_end:
             continue
         days_until = max(0, (start_dt - ref_day).days)
         upcoming.append(
@@ -1131,10 +1150,11 @@ def find_nearest_fields(
     ngay: str | None = None,
     gio_bat_dau: str | None = None,
     gio_ket_thuc: str | None = None,
+    che_do: str = "gan_toi",
     limit: int = DEFAULT_LIMIT,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Find nearest open fields to the authenticated customer's ``(ViDo, KinhDo)``.
+    """Find nearest open fields to the customer ('gan_toi') or tightest cluster ('gan_nhau').
 
     Filters strictly by:
     - ``MaTrangThai = 'TT05'`` (open)
@@ -1143,6 +1163,9 @@ def find_nearest_fields(
     - Compatible operating hours (``GioBatDau`` .. ``GioKetThuc``, treating ``00:00`` as ``24:00``)
     - No overlapping active booking in ``v_ai_lich_ban`` on ``ngay`` for ``[gio_bat_dau, gio_ket_thuc]``.
     """
+    mode = str(che_do or "gan_toi").strip().lower()
+    if mode not in {"gan_toi", "gan_nhau"}:
+        mode = "gan_toi"
     cid = _clean_text(customer_id)
     if not cid:
         raise ValueError("Yêu cầu mã khách hàng đã đăng nhập để tìm sân gần nhất.")
@@ -1249,7 +1272,7 @@ def find_nearest_fields(
                 busy_by_field[str(b_row["MaSan"])].append((b_start, b_end))
 
     window_label = f"{_fmt_hhmm(start_m)}-{_fmt_hhmm(end_m)}"
-    ranked: list[tuple[float, str, dict[str, Any]]] = []
+    eligible: list[dict[str, Any]] = []
 
     for row in candidate_rows:
         item = _compact_dict(dict(row))
@@ -1266,7 +1289,75 @@ def find_nearest_fields(
         )
         if has_overlap:
             continue
+        eligible.append(item)
 
+    if not eligible:
+        return []
+
+    if mode == "gan_nhau":
+        # Find the tightest cluster of `safe_limit` fields using pairwise Haversine distance
+        best_score: tuple[float, float, str] | None = None
+        best_cluster: list[tuple[float, dict[str, Any]]] = []
+        best_anchor_name = ""
+        for anchor in eligible:
+            a_lat, a_lon = float(anchor["ViDo"]), float(anchor["KinhDo"])
+            dists = [
+                (
+                    haversine_km(a_lat, a_lon, float(f["ViDo"]), float(f["KinhDo"])),
+                    f,
+                )
+                for f in eligible
+            ]
+            dists.sort(key=lambda pair: (pair[0], pair[1]["MaSan"]))
+            group = dists[:safe_limit]
+            max_d = group[-1][0]
+            sum_d = sum(pair[0] for pair in group)
+            score = (max_d, sum_d, anchor["MaSan"])
+            if best_score is None or score < best_score:
+                best_score = score
+                best_cluster = group
+                best_anchor_name = str(anchor["TenSan"])
+
+        results: list[dict[str, Any]] = []
+        for idx, (dist_km, item) in enumerate(best_cluster):
+            if idx == 0:
+                dist_label = "Sân tâm cụm (0 km)"
+            elif dist_km == 0.0:
+                dist_label = "Cùng khu vực (< 1 km)"
+            else:
+                dist_label = f"{dist_km:.2f} km từ sân tâm"
+            cust_dist_km = haversine_km(
+                cust_lat, cust_lon, float(item["ViDo"]), float(item["KinhDo"])
+            )
+            cust_dist_label = (
+                "Cùng khu vực (< 1 km)"
+                if cust_dist_km == 0.0
+                else f"{cust_dist_km:.2f} km"
+            )
+            results.append(
+                {
+                    "MaSan": item["MaSan"],
+                    "TenSan": item["TenSan"],
+                    "TenLoaiSan": item["TenLoaiSan"],
+                    "Diachi": item.get("Diachi") or item.get("DiaChi"),
+                    "GioBatDau": item["GioBatDau"],
+                    "GioKetThuc": item["GioKetThuc"],
+                    "GiaTheoGio": item["GiaTheoGio"],
+                    "SoLienHe": item["SoLienHe"],
+                    "DanhSachDichVu": item["DanhSachDichVu"],
+                    "KhoangCachKm": dist_km,
+                    "KhoangCach": dist_label,
+                    "KhoangCachTuKhachKm": cust_dist_km,
+                    "KhoangCachTuKhach": cust_dist_label,
+                    "SanTamCum": best_anchor_name,
+                    "NgayKiemTra": target_date,
+                    "KhungGioKiemTra": window_label,
+                }
+            )
+        return results
+
+    ranked: list[tuple[float, str, dict[str, Any]]] = []
+    for item in eligible:
         dist_km = haversine_km(cust_lat, cust_lon, float(item["ViDo"]), float(item["KinhDo"]))
         dist_label = "Cùng khu vực (< 1 km)" if dist_km == 0.0 else f"{dist_km:.2f} km"
         ranked.append(
