@@ -12,6 +12,16 @@ from .hybrid_cache import (
     detect_query_audience,
     normalize_query,
 )
+from .user_profile_cache import (
+    CUSTOMER_PROFILE_FIELDS,
+    OWNER_PROFILE_FIELDS,
+    USER_PROFILE_TTL_SECONDS,
+    delete_user_profile_cache,
+    get_user_profile_cache,
+    profile_cache_key,
+    sanitize_profile_payload,
+    set_user_profile_cache,
+)
 
 _cache_instance: HybridResponseCache | None = None
 _cache_lock = threading.Lock()
@@ -47,5 +57,13 @@ __all__ = [
     "get_hybrid_cache",
     "invalidate_rag_cache",
     "load_cache_config",
+    "CUSTOMER_PROFILE_FIELDS",
+    "OWNER_PROFILE_FIELDS",
+    "USER_PROFILE_TTL_SECONDS",
+    "delete_user_profile_cache",
+    "get_user_profile_cache",
+    "profile_cache_key",
+    "sanitize_profile_payload",
+    "set_user_profile_cache",
     "normalize_query",
 ]

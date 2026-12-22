@@ -36,7 +36,15 @@ from ai_model import (
     chatbot_with_meta,
 )
 from backend.logs_dashboard import router as logs_router
-from cache import get_cache_stats, get_hybrid_cache
+from cache import (
+    USER_PROFILE_TTL_SECONDS,
+    delete_user_profile_cache,
+    get_cache_stats,
+    get_hybrid_cache,
+    get_user_profile_cache,
+    sanitize_profile_payload,
+    set_user_profile_cache,
+)
 from database import (
     authenticate_admin,
     authenticate_customer,
@@ -50,6 +58,8 @@ from functions.knowledge import (
     get_retriever,
     sync_knowledge,
 )
+from functions.sql_queries import get_owner_profile, search_customer
+from tools.tool_executor import bind_verified_user_session
 from utils.telemetry import RequestTracer, bind_tracer, get_aggregator
 
 _REAL_CHATBOT_WITH_META = chatbot_with_meta
@@ -84,6 +94,86 @@ _SESSION_COOKIE_NAME = "sportai_admin_session"
 _SESSION_TTL_SECONDS = 8 * 3600
 _SESSIONS_LOCK = threading.Lock()
 _AUTH_SESSIONS: dict[str, dict[str, Any]] = {}
+
+_USER_SESSION_COOKIE_NAME = "sportai_user_session"
+_USER_SESSION_TTL_SECONDS = USER_PROFILE_TTL_SECONDS  # 30 minutes
+_USER_SESSIONS_LOCK = threading.Lock()
+_USER_SESSIONS: dict[str, dict[str, Any]] = {}
+
+
+def _get_user_session(request: Request) -> dict[str, Any] | None:
+    token = request.cookies.get(_USER_SESSION_COOKIE_NAME)
+    if not token:
+        return None
+    now = time.time()
+    with _USER_SESSIONS_LOCK:
+        session = _USER_SESSIONS.get(token)
+        if session is None:
+            return None
+        if session["expires_at"] <= now:
+            _USER_SESSIONS.pop(token, None)
+            delete_user_profile_cache(session["role"], session["user_id"])
+            return None
+        return dict(session)
+
+
+def _clear_user_session_and_cache(request: Request, response: Response) -> None:
+    token = request.cookies.get(_USER_SESSION_COOKIE_NAME)
+    old_session: dict[str, Any] | None = None
+    if token:
+        with _USER_SESSIONS_LOCK:
+            old_session = _USER_SESSIONS.pop(token, None)
+    if old_session is not None:
+        delete_user_profile_cache(old_session["role"], old_session["user_id"])
+    response.delete_cookie(key=_USER_SESSION_COOKIE_NAME, path="/")
+
+
+def _load_safe_profile_from_db(role: str, user_id: str) -> dict[str, Any] | None:
+    if role == "customer":
+        rows = search_customer(customer_id=user_id, limit=1)
+        return sanitize_profile_payload("customer", rows[0]) if rows else None
+    if role == "chu_san":
+        prof = get_owner_profile(owner_id=user_id)
+        return sanitize_profile_payload("chu_san", prof) if prof else None
+    return None
+
+
+def _establish_user_session_and_cache(
+    role: str,
+    user_id: str,
+    request: Request,
+    response: Response,
+) -> dict[str, Any] | None:
+    # Always delete any previous account's session and Redis profile cache first
+    _clear_user_session_and_cache(request, response)
+    norm_id = user_id.strip().upper()
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _USER_SESSIONS_LOCK:
+        expired = [k for k, v in _USER_SESSIONS.items() if v["expires_at"] <= now]
+        for k in expired:
+            old = _USER_SESSIONS.pop(k, None)
+            if old is not None:
+                delete_user_profile_cache(old["role"], old["user_id"])
+        _USER_SESSIONS[token] = {
+            "role": role,
+            "user_id": norm_id,
+            "expires_at": now + _USER_SESSION_TTL_SECONDS,
+        }
+    response.set_cookie(
+        key=_USER_SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=_USER_SESSION_TTL_SECONDS,
+        path="/",
+    )
+    safe_profile = _load_safe_profile_from_db(role, norm_id)
+    if safe_profile is not None:
+        set_user_profile_cache(
+            role, norm_id, safe_profile, ttl_seconds=_USER_SESSION_TTL_SECONDS
+        )
+    return safe_profile
 
 
 def _create_admin_session(admin_info: dict[str, str]) -> str:
@@ -543,7 +633,35 @@ async def admin_me(request: Request) -> AuthStatusResponse:
 async def admin_logout(request: Request, response: Response) -> AuthStatusResponse:
     _delete_admin_session(request)
     response.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+    _clear_user_session_and_cache(request, response)
     return AuthStatusResponse(authenticated=False)
+
+
+@app.get("/api/auth/profile")
+async def user_profile(request: Request) -> dict[str, Any]:
+    """Trả thông tin cá nhân (không chứa MatKhau/ViDo/KinhDo) từ Redis cache của phiên đăng nhập hiện tại."""
+    user_session = _get_user_session(request)
+    if user_session is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Vui lòng đăng nhập để xem thông tin cá nhân.",
+        )
+    role = user_session["role"]
+    user_id = user_session["user_id"]
+    cached = await asyncio.to_thread(get_user_profile_cache, role, user_id)
+    if cached is not None:
+        return {"ok": True, "role": role, "profile": cached}
+    safe_profile = await asyncio.to_thread(_load_safe_profile_from_db, role, user_id)
+    if safe_profile is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hồ sơ người dùng.")
+    await asyncio.to_thread(
+        set_user_profile_cache,
+        role,
+        user_id,
+        safe_profile,
+        ttl_seconds=_USER_SESSION_TTL_SECONDS,
+    )
+    return {"ok": True, "role": role, "profile": safe_profile}
 
 
 @app.post("/api/auth/user-login", response_model=UserAuthResponse)
@@ -559,6 +677,7 @@ async def user_login(
             info = await asyncio.to_thread(authenticate_admin, ident, req.mat_khau)
             if info is None:
                 raise HTTPException(status_code=401, detail="Sai mã Admin hoặc mật khẩu.")
+            _clear_user_session_and_cache(request, response)
             token = _create_admin_session(info)
             response.set_cookie(
                 key=_SESSION_COOKIE_NAME,
@@ -587,6 +706,13 @@ async def user_login(
                     status_code=401,
                     detail="Sai SĐT/Email/Mã chủ sân hoặc mật khẩu (MST/Mã chủ sân).",
                 )
+            await asyncio.to_thread(
+                _establish_user_session_and_cache,
+                "chu_san",
+                owner["ma_chu_san"],
+                request,
+                response,
+            )
             return UserAuthResponse(
                 authenticated=True,
                 role="chu_san",
@@ -600,6 +726,13 @@ async def user_login(
                 status_code=401,
                 detail="Sai số điện thoại/email hoặc mật khẩu.",
             )
+        await asyncio.to_thread(
+            _establish_user_session_and_cache,
+            "customer",
+            cust["customer_id"],
+            request,
+            response,
+        )
         return UserAuthResponse(
             authenticated=True,
             role="customer",
@@ -647,6 +780,13 @@ async def user_register(
             detail="Không thể tạo tài khoản lúc này. Vui lòng thử lại sau.",
         )
 
+    await asyncio.to_thread(
+        _establish_user_session_and_cache,
+        "customer",
+        created["customer_id"],
+        request,
+        response,
+    )
     return UserAuthResponse(
         authenticated=True,
         role="customer",
@@ -684,6 +824,13 @@ async def owner_register(
             detail="Không thể tạo tài khoản chủ sân lúc này. Vui lòng thử lại sau.",
         )
 
+    await asyncio.to_thread(
+        _establish_user_session_and_cache,
+        "chu_san",
+        created["ma_chu_san"],
+        request,
+        response,
+    )
     return UserAuthResponse(
         authenticated=True,
         role="chu_san",
@@ -711,7 +858,20 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
         )
 
     admin_session = _get_admin_session(request)
-    effective_auth = _resolve_auth_context(req.auth_context, admin_session)
+    user_session = _get_user_session(request)
+    if user_session is not None:
+        # Authenticated HttpOnly cookie ALWAYS overrides client-sent auth_context to prevent spoofing
+        effective_auth = (
+            {"role": "customer", "customer_id": user_session["user_id"]}
+            if user_session["role"] == "customer"
+            else {"role": "chu_san", "ma_chu_san": user_session["user_id"]}
+        )
+        verified_role: str | None = user_session["role"]
+        verified_uid: str | None = user_session["user_id"]
+    else:
+        effective_auth = _resolve_auth_context(req.auth_context, admin_session)
+        verified_role = None
+        verified_uid = None
     # Only pass standard RBAC fields to AI layer (never leak session internals)
     tool_auth: dict[str, Any] | None = None
     if effective_auth is not None:
@@ -794,6 +954,7 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
             bind_tracer(tracer),
             bind_overflow_history(overflow_history),
             bind_prechecked_cache_miss(prechecked_miss),
+            bind_verified_user_session(verified_role, verified_uid),
         ):
             reply, meta = await asyncio.to_thread(
                 chatbot_with_meta,
