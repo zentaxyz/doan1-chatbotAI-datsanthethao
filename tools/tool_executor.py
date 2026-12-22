@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from cache import (
+    get_user_profile_cache,
+    sanitize_profile_payload,
+    set_user_profile_cache,
+)
 
 from functions.knowledge import (
     RAG_MAX_TOP_K,
@@ -567,6 +576,23 @@ def _handle_get_bookings(
     return _json_ok(sys_stats, 1)
 
 
+_VERIFIED_WEB_SESSION_VAR: contextvars.ContextVar[tuple[str, str] | None] = (
+    contextvars.ContextVar("verified_web_session", default=None)
+)
+
+
+@contextmanager
+def bind_verified_user_session(role: str | None, user_id: str | None) -> Iterator[None]:
+    """Bind a server-verified Web HttpOnly session (role, user_id) for Redis profile read-through."""
+    token = _VERIFIED_WEB_SESSION_VAR.set(
+        (role, user_id.upper()) if role in {"customer", "chu_san"} and user_id else None
+    )
+    try:
+        yield
+    finally:
+        _VERIFIED_WEB_SESSION_VAR.reset(token)
+
+
 def _handle_search_customer(
     args: dict[str, Any],
     auth_context: dict[str, Any] | None = None,
@@ -574,7 +600,7 @@ def _handle_search_customer(
 ) -> str:
     auth = _extract_auth(auth_context)
     if auth is None:
-        return _json_error("Yêu cầu xác thực để tra cứu thông tin khách hàng.")
+        return _json_error("Vui lòng đăng nhập để xem thông tin cá nhân.")
     role, current_cid = auth
 
     _reject_unknown_args(args, {"keyword", "customer_id", "phone", "limit"})
@@ -606,10 +632,18 @@ def _handle_search_customer(
             keyword = None
         if keyword or phone:
             return _json_error("Bạn không có quyền tìm kiếm thông tin khách hàng khác.")
+        verified = _VERIFIED_WEB_SESSION_VAR.get()
+        if verified == ("customer", current_cid):
+            cached = get_user_profile_cache("customer", current_cid)
+            if cached is not None:
+                return _json_ok(cached, 1)
         rows = search_customer(customer_id=current_cid, limit=1, db_path=db_path)
         if not rows:
             return _json_error("Không tìm thấy hồ sơ khách hàng.")
-        return _json_ok(rows[0], 1)
+        safe_profile = sanitize_profile_payload("customer", rows[0]) or rows[0]
+        if verified == ("customer", current_cid):
+            set_user_profile_cache("customer", current_cid, safe_profile)
+        return _json_ok(safe_profile, 1)
 
     if not any((keyword, req_cid, phone)):
         return _json_error(
@@ -688,10 +722,18 @@ def _handle_get_owner_info(
     )
 
     if action == "profile":
+        verified = _VERIFIED_WEB_SESSION_VAR.get()
+        if verified == ("chu_san", current_owner_id):
+            cached = get_user_profile_cache("chu_san", current_owner_id)
+            if cached is not None:
+                return _json_ok(cached, 1)
         profile = get_owner_profile(owner_id=current_owner_id, db_path=db_path)
         if profile is None:
             return _json_error("Không tìm thấy hồ sơ chủ sân.")
-        return _json_ok(profile, 1)
+        safe_profile = sanitize_profile_payload("chu_san", profile) or profile
+        if verified == ("chu_san", current_owner_id):
+            set_user_profile_cache("chu_san", current_owner_id, safe_profile)
+        return _json_ok(safe_profile, 1)
 
     if action == "fields":
         rows = get_owner_fields(
