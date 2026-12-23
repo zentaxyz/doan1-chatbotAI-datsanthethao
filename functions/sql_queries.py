@@ -162,6 +162,22 @@ def search_fields(
 
     with ai_readonly_connection(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
+        # Accent-insensitive fallback ONLY when primary accented LIKE returns 0 rows
+        if not rows and kw:
+            fb_conditions, fb_params = _build_search_fields_where(
+                kw=kw, ftype=ftype, max_price=max_price, st=st, unaccent=True
+            )
+            fb_where = f" WHERE {' AND '.join(fb_conditions)}" if fb_conditions else ""
+            fb_sql = (
+                "SELECT MaSan, TenSan, TenLoaiSan, Diachi, GioBatDau, GioKetThuc, "
+                "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang, "
+                "COUNT(*) OVER() AS _TotalMatching "
+                f"FROM v_ai_san{fb_where} "
+                f"{order_sql}"
+                "LIMIT ?"
+            )
+            fb_params.append(safe_limit)
+            rows = conn.execute(fb_sql, fb_params).fetchall()
         fields = [_compact_dict(dict(r)) for r in rows]
         if not fields:
             return []
@@ -223,9 +239,11 @@ def _build_search_fields_where(
     ftype: str | None = None,
     max_price: float | None = None,
     st: str | None = None,
+    unaccent: bool = False,
 ) -> tuple[list[str], list[Any]]:
     conditions: list[str] = []
     params: list[Any] = []
+    fn = "vi_unaccent" if unaccent else "vi_lower"
 
     if kw:
         parts = [p.strip() for p in kw.split("|") if p.strip()]
@@ -238,10 +256,10 @@ def _build_search_fields_where(
                 else:
                     pat = _like_pattern(part)
                     group.append(
-                        "(vi_lower(TenSan) LIKE ? ESCAPE '\\' "
-                        "OR vi_lower(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
-                        "OR vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
-                        "OR vi_lower(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
+                        f"({fn}(TenSan) LIKE ? ESCAPE '\\' "
+                        f"OR {fn}(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
+                        f"OR {fn}(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
+                        f"OR {fn}(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
                     )
                     params.extend([pat, pat, pat, pat])
             conditions.append("(" + " OR ".join(group) + ")")
@@ -251,10 +269,10 @@ def _build_search_fields_where(
         else:
             pat = _like_pattern(kw)
             conditions.append(
-                "(vi_lower(TenSan) LIKE ? ESCAPE '\\' "
-                "OR vi_lower(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
-                "OR vi_lower(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
-                "OR vi_lower(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
+                f"({fn}(TenSan) LIKE ? ESCAPE '\\' "
+                f"OR {fn}(COALESCE(Diachi, '')) LIKE ? ESCAPE '\\' "
+                f"OR {fn}(COALESCE(TenLoaiSan, '')) LIKE ? ESCAPE '\\' "
+                f"OR {fn}(COALESCE(DanhSachDichVu, '')) LIKE ? ESCAPE '\\')"
             )
             params.extend([pat, pat, pat, pat])
 
