@@ -23,7 +23,9 @@ from .config import (
     DEFAULT_MIN_SCORE,
     DEFAULT_RELATIVE_MARGIN,
     DEFAULT_RERANK_MIN_SCORE,
+    GUIDES_URL_PREFIX,
     MAX_CONTEXT_CHARS,
+    MAX_RESPONSE_IMAGES,
     RERANK_CANDIDATE_CAP,
     RetrievedChunk,
 )
@@ -226,6 +228,8 @@ def _to_result(
         audience=str(meta.get("audience", DEFAULT_AUDIENCE)),
         source_path=str(meta.get("source_path", "")),
         chunk_index=int(meta.get("chunk_index", -1)),
+        image_url=str(meta.get("image_url") or ""),
+        image_title=str(meta.get("image_title") or ""),
     )
 
 
@@ -531,6 +535,26 @@ def _merge_page_ranges(pages: set[int]) -> str:
             start = end = p
     ranges.append(f"{start}-{end}" if start != end else str(start))
     return ", ".join(ranges)
+
+
+def format_images(
+    results: Sequence[RetrievedChunk],
+    *,
+    max_images: int = MAX_RESPONSE_IMAGES,
+) -> list[tuple[str, str]]:
+    """Return deduplicated ``(title, image_url)`` pairs for safe public guide images."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for r in results:
+        url = str(r.get("image_url") or "").strip()
+        if not url or not url.startswith(f"{GUIDES_URL_PREFIX}/") or url in seen:
+            continue
+        title = str(r.get("image_title") or r.get("article") or "Ảnh hướng dẫn").strip()
+        seen.add(url)
+        out.append((title, url))
+        if len(out) >= max_images:
+            break
+    return out
 
 
 def format_sources(results: Sequence[RetrievedChunk]) -> str:

@@ -19,6 +19,7 @@ from cache import (
 from functions.knowledge import (
     RAG_MAX_TOP_K,
     format_context,
+    format_images,
     format_sources,
     search_knowledge,
 )
@@ -54,6 +55,7 @@ MAX_TOP_K = RAG_MAX_TOP_K
 RAG_EMPTY_MESSAGE = "Không tìm thấy thông tin liên quan trong tài liệu hệ thống."
 VALID_AUDIENCES = {"khach_hang", "chu_san", "chung"}
 SOURCES_DELIMITER = "\n\n__SOURCES__\n"
+IMAGES_DELIMITER = "\n\n__IMAGES__\n"
 
 VALID_ROLES = {"customer", "chu_san", "admin"}
 PRIVILEGED_ROLES = {"admin"}
@@ -279,7 +281,14 @@ def _handle_search_knowledge(
         strip_article_numbers=True,
     )
     sources = format_sources(results)
-    return f"{context}{SOURCES_DELIMITER}{sources}" if sources else context
+    images = format_images(results)
+    out = context
+    if images:
+        img_lines = "\n".join(f"{title}\t{url}" for title, url in images)
+        out = f"{out}{IMAGES_DELIMITER}{img_lines}"
+    if sources:
+        out = f"{out}{SOURCES_DELIMITER}{sources}"
+    return out
 
 
 # --------------------------------------------------------------------------- #
