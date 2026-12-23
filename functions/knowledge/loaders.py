@@ -160,6 +160,22 @@ def _normalize_guide_title(text: str) -> str:
     return " ".join(lines).strip()
 
 
+# Exact curated callouts for visual screenshots where raw OCR mixes decorative UI labels
+# (e.g., sidebar sports cards) with the actual instruction callout boxes.
+_CURATED_GUIDE_TEXT: dict[str, str] = {
+    "hướng dẫn sài các chức năng web": (
+        "CHỈ liệt kê đúng 7 chức năng được chú thích trên ảnh hướng dẫn sau:\n"
+        "1. Thu gọn / Mở rộng Sidebar.\n"
+        "2. Tạo cuộc trò chuyện mới (Bắt đầu phiên chat mới, làm mới ngữ cảnh).\n"
+        "3. Khám phá các loại sân (Xem đặc điểm, bảng giá từng loại sân).\n"
+        "4. Đăng ký & Đăng nhập (Tài khoản Khách / Chủ sân / Admin).\n"
+        "5. Gợi ý câu hỏi nhanh (Bấm để hỏi nhanh giá, lịch trống, cọc, dịch vụ).\n"
+        "6. Trợ lý ảo tư vấn trực tiếp (Xem phản hồi, giải đáp từ SportAI).\n"
+        "7. Nhập câu hỏi & Gửi (Gõ câu hỏi tự nhiên + nhấn Enter hoặc Gửi)."
+    ),
+}
+
+
 def _extract_pdf_guide_pages(
     pdf: Any,
     path: Path,
@@ -262,8 +278,11 @@ def _extract_pdf_guide_pages(
 
             # Add natural Vietnamese synonym for common typo "sài" -> "sử dụng" in searchable text
             title_hint = f"{title} (sử dụng)" if "sài" in title.lower() else title
+            curated = _CURATED_GUIDE_TEXT.get(title.strip().lower())
             combined_parts = [f"## {title_hint}"]
-            if ocr_text:
+            if curated:
+                combined_parts.append(curated)
+            elif ocr_text:
                 combined_parts.append(ocr_text)
             guide_pages.append(
                 {

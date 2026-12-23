@@ -1032,6 +1032,121 @@ async function initAuthState() {
   }
 }
 
+function initImageLightbox() {
+  if (!chatBox) return;
+
+  const overlay = document.createElement("div");
+  overlay.className = "img-lightbox hidden";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "img-lightbox-toolbar";
+
+  const titleEl = document.createElement("span");
+  titleEl.className = "img-lightbox-title";
+
+  const zoomOutBtn = document.createElement("button");
+  zoomOutBtn.type = "button";
+  zoomOutBtn.className = "img-lightbox-btn";
+  zoomOutBtn.textContent = "−";
+  zoomOutBtn.title = "Thu nhỏ";
+
+  const resetBtn = document.createElement("button");
+  resetBtn.type = "button";
+  resetBtn.className = "img-lightbox-btn";
+  resetBtn.textContent = "100%";
+  resetBtn.title = "Kích thước mặc định";
+
+  const zoomInBtn = document.createElement("button");
+  zoomInBtn.type = "button";
+  zoomInBtn.className = "img-lightbox-btn";
+  zoomInBtn.textContent = "+";
+  zoomInBtn.title = "Phóng to";
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "img-lightbox-btn";
+  closeBtn.textContent = "✕ Đóng";
+
+  toolbar.append(titleEl, zoomOutBtn, resetBtn, zoomInBtn, closeBtn);
+
+  const stage = document.createElement("div");
+  stage.className = "img-lightbox-stage";
+
+  const previewImg = document.createElement("img");
+  previewImg.className = "img-lightbox-img";
+  stage.appendChild(previewImg);
+
+  overlay.append(toolbar, stage);
+  document.body.appendChild(overlay);
+
+  let scale = 1;
+  const applyScale = (next) => {
+    scale = Math.min(3, Math.max(0.75, Math.round(next * 100) / 100));
+    previewImg.style.transform = `scale(${scale})`;
+    previewImg.style.cursor = scale > 1 ? "zoom-out" : "zoom-in";
+    resetBtn.textContent = `${Math.round(scale * 100)}%`;
+  };
+
+  const openLightbox = (src, alt) => {
+    previewImg.src = src;
+    previewImg.alt = alt || "Ảnh hướng dẫn";
+    titleEl.textContent = alt || "Ảnh hướng dẫn";
+    applyScale(1);
+    overlay.classList.remove("hidden");
+  };
+
+  const closeLightbox = () => {
+    overlay.classList.add("hidden");
+    previewImg.removeAttribute("src");
+  };
+
+  chatBox.addEventListener("click", (e) => {
+    const target = e.target;
+    if (
+      target &&
+      target.tagName === "IMG" &&
+      target.closest(".assistant .bubble")
+    ) {
+      openLightbox(target.src, target.alt);
+    }
+  });
+
+  zoomInBtn.addEventListener("click", () => applyScale(scale + 0.25));
+  zoomOutBtn.addEventListener("click", () => applyScale(scale - 0.25));
+  resetBtn.addEventListener("click", () => applyScale(1));
+  closeBtn.addEventListener("click", closeLightbox);
+
+  previewImg.addEventListener("click", (e) => {
+    e.stopPropagation();
+    applyScale(scale > 1 ? 1 : 1.75);
+  });
+
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay || e.target === stage) {
+      closeLightbox();
+    }
+  });
+
+  overlay.addEventListener(
+    "wheel",
+    (e) => {
+      if (overlay.classList.contains("hidden")) return;
+      e.preventDefault();
+      applyScale(scale + (e.deltaY < 0 ? 0.15 : -0.15));
+    },
+    { passive: false }
+  );
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !overlay.classList.contains("hidden")) {
+      closeLightbox();
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   initAuthState();
+  initImageLightbox();
 });
