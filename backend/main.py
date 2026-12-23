@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -19,7 +20,7 @@ if str(BASE_DIR) not in sys.path:
 import ollama
 import redis
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, Field
 
@@ -33,6 +34,8 @@ from ai_model import (
     _is_cache_eligible_query,
     bind_overflow_history,
     bind_prechecked_cache_miss,
+    bind_stream_callback,
+    bind_web_table_mode,
     chatbot_with_meta,
 )
 from backend.logs_dashboard import router as logs_router
@@ -955,6 +958,7 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
             bind_overflow_history(overflow_history),
             bind_prechecked_cache_miss(prechecked_miss),
             bind_verified_user_session(verified_role, verified_uid),
+            bind_web_table_mode(True),
         ):
             reply, meta = await asyncio.to_thread(
                 chatbot_with_meta,
@@ -995,3 +999,184 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
     raw_tables = meta.get("sql_tables") or []
     tables = [SqlTable(**tbl) for tbl in raw_tables if isinstance(tbl, dict)]
     return ChatResponse(reply=reply, tables=tables)
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
+    """SSE streaming chat endpoint: emits ``token`` deltas as Ollama generates, then ``done``."""
+    if not req.messages:
+        raise HTTPException(status_code=400, detail="Danh sách tin nhắn trống.")
+
+    last_msg = req.messages[-1]
+    user_message = last_msg.content.strip()
+    if last_msg.role != "user" or not user_message:
+        raise HTTPException(
+            status_code=400,
+            detail="Tin nhắn cuối cùng phải từ người dùng (role='user') và không được rỗng.",
+        )
+
+    admin_session = _get_admin_session(request)
+    user_session = _get_user_session(request)
+    if user_session is not None:
+        effective_auth = (
+            {"role": "customer", "customer_id": user_session["user_id"]}
+            if user_session["role"] == "customer"
+            else {"role": "chu_san", "ma_chu_san": user_session["user_id"]}
+        )
+        verified_role: str | None = user_session["role"]
+        verified_uid: str | None = user_session["user_id"]
+    else:
+        effective_auth = _resolve_auth_context(req.auth_context, admin_session)
+        verified_role = None
+        verified_uid = None
+    tool_auth: dict[str, Any] | None = None
+    if effective_auth is not None:
+        tool_auth = {"role": effective_auth["role"]}
+        if "customer_id" in effective_auth:
+            tool_auth["customer_id"] = effective_auth["customer_id"]
+        if "ma_chu_san" in effective_auth:
+            tool_auth["ma_chu_san"] = effective_auth["ma_chu_san"]
+
+    max_history_messages = MAX_HISTORY_TURNS * 2
+    prior_messages = [
+        {"role": m.role, "content": m.content}
+        for m in req.messages[:-1]
+        if m.content.strip()
+    ]
+    overflow_history = (
+        prior_messages[:-max_history_messages]
+        if len(prior_messages) > max_history_messages
+        else []
+    )
+    history = (
+        prior_messages[-max_history_messages:]
+        if len(prior_messages) > max_history_messages
+        else prior_messages
+    )
+    incoming_history_len = len(history)
+    tracer = RequestTracer(auth_context=effective_auth, user_query=user_message)
+
+    def _sse(payload: dict[str, Any]) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    async def event_gen():
+        # Warm Cache Fast-Path
+        prechecked_miss: Any = None
+        if chatbot_with_meta is _REAL_CHATBOT_WITH_META and _is_cache_eligible_query(
+            user_message, history
+        ):
+            active_cache = get_hybrid_cache()
+            if active_cache is not None and active_cache.enabled:
+                cache_scope = _get_cache_scope(tool_auth)
+                with bind_tracer(tracer):
+                    lookup = await asyncio.to_thread(
+                        active_cache.get,
+                        user_message,
+                        scope=cache_scope,
+                    )
+                if lookup.hit and lookup.answer:
+                    cache_route = "cache_l1" if lookup.hit_type == "exact" else "cache_l2"
+                    tracer.set_outcome(route=cache_route, status="ok")
+                    reply = _append_sources(lookup.answer, lookup.sources)
+                    meta = {
+                        "hit_type": lookup.hit_type,
+                        "latency_ms": round(lookup.latency_ms, 2),
+                        "similarity": lookup.similarity,
+                        "tools_called": [],
+                        "cache_written": False,
+                        "prompt_eval_counts": [],
+                        "sql_tables": [],
+                    }
+                    _log_chat_metrics(
+                        user_message=user_message,
+                        auth_context=effective_auth,
+                        history_len=incoming_history_len,
+                        meta=meta,
+                    )
+                    tracer.flush()
+                    yield _sse({"type": "done", "reply": reply, "tables": []})
+                    return
+                prechecked_miss = lookup
+
+        cold_sem = _get_cold_llm_semaphore()
+        try:
+            await asyncio.wait_for(cold_sem.acquire(), timeout=COLD_LLM_QUEUE_TIMEOUT_S)
+        except TimeoutError:
+            tracer.set_outcome(route="direct", status="error")
+            tracer.flush()
+            yield _sse({
+                "type": "error",
+                "status": 429,
+                "detail": "Hệ thống AI đang có nhiều yêu cầu xử lý cùng lúc, vui lòng thử lại sau vài giây.",
+            })
+            return
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _on_token(delta: str) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, {"type": "token", "content": delta})
+
+        def _worker() -> None:
+            try:
+                with (
+                    bind_tracer(tracer),
+                    bind_overflow_history(overflow_history),
+                    bind_prechecked_cache_miss(prechecked_miss),
+                    bind_verified_user_session(verified_role, verified_uid),
+                    bind_web_table_mode(True),
+                    bind_stream_callback(_on_token),
+                ):
+                    reply, meta = chatbot_with_meta(
+                        user_message,
+                        history=history,
+                        auth_context=tool_auth,
+                    )
+                _log_chat_metrics(
+                    user_message=user_message,
+                    auth_context=effective_auth,
+                    history_len=incoming_history_len,
+                    meta=meta,
+                )
+                tracer.flush()
+                raw_tables = meta.get("sql_tables") or []
+                tables = [tbl for tbl in raw_tables if isinstance(tbl, dict)]
+                loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    {"type": "done", "reply": reply, "tables": tables},
+                )
+            except Exception as exc:
+                tracer.set_outcome(status="error")
+                tracer.flush()
+                logger.exception("Unhandled error in /api/chat/stream")
+                detail = (
+                    "Không kết nối được AI Local. Hãy kiểm tra Ollama đã chạy chưa."
+                    if "connect" in str(exc).lower()
+                    else "Đã xảy ra lỗi nội bộ khi xử lý yêu cầu. Vui lòng thử lại sau."
+                )
+                loop.call_soon_threadsafe(
+                    queue.put_nowait, {"type": "error", "status": 500, "detail": detail}
+                )
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        task = asyncio.create_task(asyncio.to_thread(_worker))
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield _sse(item)
+            await task
+        finally:
+            cold_sem.release()
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
