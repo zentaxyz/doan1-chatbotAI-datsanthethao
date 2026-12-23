@@ -310,6 +310,50 @@ def _fetch_candidates(
     return [(doc_id, *dense_map[doc_id]) for doc_id in candidate_ids if doc_id in dense_map]
 
 
+_GUIDE_ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("reset", re.compile(r"quên mật khẩu|khôi phục mật khẩu|mất mật khẩu|đặt lại mật khẩu|lấy lại mật khẩu", re.IGNORECASE)),
+    ("register", re.compile(r"đăng ký|tạo tài khoản|mở tài khoản", re.IGNORECASE)),
+    ("login", re.compile(r"đăng nhập", re.IGNORECASE)),
+    ("web", re.compile(r"chức năng web|tính năng trên giao diện|cuộc trò chuyện mới|cách dùng.*web|sử dụng.*web|sài.*web", re.IGNORECASE)),
+)
+_GUIDE_OWNER_RE = re.compile(r"chủ sân|\bmst\b|mã số thuế|quản lý sân", re.IGNORECASE)
+_GUIDE_CUSTOMER_RE = re.compile(r"khách hàng|khách đặt sân|tài khoản khách", re.IGNORECASE)
+
+
+def _guide_intent_adjustment(query: str, meta: dict[str, Any]) -> float:
+    """Small score tie-breaker for visual guide chunks (compensates light OCR accent noise)."""
+    if not meta.get("image_url"):
+        return 0.0
+    title = str(meta.get("image_title") or meta.get("article") or "").lower()
+    if not title:
+        return 0.0
+    q_actions = {name for name, pat in _GUIDE_ACTION_PATTERNS if pat.search(query)}
+    if "reset" in q_actions:
+        q_actions.discard("login")
+    t_actions = {name for name, pat in _GUIDE_ACTION_PATTERNS if pat.search(title)}
+    adj = 0.0
+    if q_actions and t_actions:
+        if q_actions & t_actions:
+            adj += 0.16
+        else:
+            adj -= 0.12
+    q_owner = bool(_GUIDE_OWNER_RE.search(query))
+    q_cust = bool(_GUIDE_CUSTOMER_RE.search(query))
+    t_owner = bool(_GUIDE_OWNER_RE.search(title))
+    t_cust = bool(_GUIDE_CUSTOMER_RE.search(title))
+    if q_owner and not q_cust:
+        if t_owner and not t_cust:
+            adj += 0.08
+        elif t_cust and not t_owner:
+            adj -= 0.08
+    elif q_cust and not q_owner:
+        if t_cust and not t_owner:
+            adj += 0.08
+        elif t_owner and not t_cust:
+            adj -= 0.08
+    return adj
+
+
 def _select_and_expand(
     col: Collection,
     total: int,
@@ -338,13 +382,24 @@ def _select_and_expand(
         )
         if rr_scores and raw_top1_holder is not None:
             raw_top1_holder.append(float(max(rr_scores)))
-        for (cid, doc, meta, dist), rr_score in sorted(
-            zip(pool, rr_scores), key=lambda x: x[1], reverse=True
+        adjusted_pool = [
+            (cid, doc, meta, dist, float(rr_score) + _guide_intent_adjustment(query, meta), float(rr_score))
+            for (cid, doc, meta, dist), rr_score in zip(pool, rr_scores)
+        ]
+        for cid, doc, meta, dist, adj_score, raw_rr in sorted(
+            adjusted_pool, key=lambda x: x[4], reverse=True
         ):
             exact_id = _has_exact_identifier_match(query, doc)
-            if rerank_min_score is not None and rr_score < rerank_min_score and not exact_id:
+            is_guide = bool(meta.get("image_url"))
+            effective_min = (
+                max(0.20, rerank_min_score - 0.18)
+                if (rerank_min_score is not None and is_guide)
+                else rerank_min_score
+            )
+            check_score = adj_score if is_guide else raw_rr
+            if effective_min is not None and check_score < effective_min and not exact_id:
                 continue
-            scored.append((cid, doc, meta, dist, rr_score))
+            scored.append((cid, doc, meta, dist, min(1.0, max(0.0, check_score))))
     else:
         top_cosine: float | None = None
         for cid, doc, meta, dist in raw_hits:

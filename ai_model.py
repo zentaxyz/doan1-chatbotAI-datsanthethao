@@ -135,7 +135,13 @@ _PLATFORM_HOWTO_RE = re.compile(
     r"tôi có thể\s+(?:tìm kiếm sân|xem hình ảnh|xem lịch sử giao dịch|đăng ký|đặt sân cố định|thiết lập|thanh toán|thay đổi|truy cập|gửi|quản lý)|"
     r"bảng đối soát\s+ở đâu|ở đâu\s*\??$|"
     r"website\s+(?:alobooking\.com\s+)?(?:là gì|lấy thông tin|có trực tiếp|có thu phí|có sử dụng)|"
-    r"nền tảng có hỗ trợ)",
+    r"nền tảng có hỗ trợ|"
+    r"hướng dẫn\s+(?:sử dụng|sài|dùng|đăng ký|đăng nhập|khôi phục|tạo tài khoản)|"
+    r"(?:cách|làm sao(?:\s+để)?|muốn)\s+(?:dùng|sử dụng|tạo cuộc trò chuyện|tạo tài khoản|mở tài khoản|đăng ký|đăng nhập|lấy lại|khôi phục|đặt lại)|"
+    r"(?:tạo|mở|đăng ký)\s+tài khoản(?:\s+(?:khách|chủ sân))?|"
+    r"đăng nhập\s+(?:tài khoản|vào\s+(?:hệ thống|trang|web)|bằng\s+(?:số điện thoại|email|sđt))|"
+    r"quên mật khẩu|khôi phục mật khẩu|mất mật khẩu|đặt lại mật khẩu|lấy lại mật khẩu|"
+    r"chức năng web|tính năng trên giao diện|cuộc trò chuyện mới)",
     re.IGNORECASE,
 )
 
@@ -159,12 +165,12 @@ _SYSTEM_PROMPT_DIRECT = (
 )
 
 _SYSTEM_PROMPT_RAG = (
-    "Bạn là trợ lý ảo ALObooking.com. BẮT BUỘC gọi `search_knowledge` cho mọi câu hỏi về chính sách, "
+    "Bạn là trợ lý ảo ALObooking.com (SportAI). BẮT BUỘC gọi `search_knowledge` cho mọi câu hỏi về chính sách, "
     "điều khoản, quy định, hướng dẫn hoặc tài liệu nội bộ (luôn viết `query` bằng tiếng Việt CÓ DẤU đầy đủ, độc lập nếu hỏi nối tiếp).\n"
     "Quy tắc: Chỉ dùng dữ liệu từ kết quả tra cứu; chép CHÍNH XÁC mọi con số ngày/giờ/tiền (vd: 3 đến 7 ngày làm việc, không tự đổi số); "
     "KHÔNG ghi số Điều/Khoản hay 'Theo Điều...'; "
     "KHÔNG tự ghi tên file hay mục 'Nguồn:'; KHÔNG nhắc tên tool kỹ thuật. "
-    "Văn bản từ OCR có thể lỗi dấu nhẹ, dựa ngữ cảnh để hiểu đúng số liệu. "
+    "Văn bản từ OCR có thể lỗi dấu nhẹ, dựa ngữ cảnh để hiểu đúng và tóm tắt đầy đủ các bước hướng dẫn hoặc số liệu (hệ thống sẽ tự đính kèm ảnh minh họa). "
     "Nếu câu hỏi ngoài phạm vi đặt sân (viết code, đặt vé máy bay...), từ chối lịch sự và KHÔNG gợi ý hỗ trợ thêm. "
     'Nếu không có thông tin phù hợp, trả lời đúng câu: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống." '
     f"{_CONCISE_STYLE_RULE}"

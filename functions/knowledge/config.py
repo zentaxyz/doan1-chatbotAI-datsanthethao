@@ -20,7 +20,7 @@ OCR_BACKEND = "ocria-nano"
 OCR_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 GUIDES_IMAGE_DIR = PROJECT_ROOT / "frontend" / "guides"
 GUIDES_URL_PREFIX = "/static/guides"
-MAX_RESPONSE_IMAGES = 2
+MAX_RESPONSE_IMAGES = 1
 
 MODEL_ID = "intfloat/multilingual-e5-small"
 E5_ONNX_MODEL_ID = "intfloat/multilingual-e5-small-int8"
