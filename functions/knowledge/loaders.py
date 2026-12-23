@@ -27,6 +27,8 @@ from .config import (
     AUDIENCE_RULES,
     CHUNK_MAX_CHARS,
     DEFAULT_AUDIENCE,
+    GUIDES_IMAGE_DIR,
+    GUIDES_URL_PREFIX,
     MODEL_ID,
     MODEL_MAX_TOKENS,
     OCR_BACKEND,
@@ -152,17 +154,157 @@ def detect_audience(source: str, source_path: str | None = None) -> str:
     return next((label for kw, label in AUDIENCE_RULES if kw in name), DEFAULT_AUDIENCE)
 
 
+def _normalize_guide_title(text: str) -> str:
+    """Clean multi-line PDF heading positioned above a guide screenshot."""
+    lines = [" ".join(line.split()) for line in _nfc(text).splitlines() if line.strip()]
+    return " ".join(lines).strip()
+
+
+def _extract_pdf_guide_pages(
+    pdf: Any,
+    path: Path,
+    *,
+    is_private: bool,
+    doc_key: str,
+    cache_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Extract embedded guide images + nearest heading above + OCR text for visual PDFs.
+
+    Only runs on non-private PDFs whose pages contain large images with sparse text
+    (e.g. ``Hướng dẫn Sport-AI.pdf``), so normal text policy PDFs and private files
+    are untouched and never exposed under ``/static/guides/``.
+    """
+    if is_private:
+        return []
+
+    min_width, min_height = 300, 200
+    max_text_chars_per_page = 300
+
+    # Quick pre-check: must look like an image-based guide PDF
+    candidate_images_total = 0
+    for page in pdf:
+        text_len = len((page.get_text("text") or "").strip())
+        if text_len > max_text_chars_per_page:
+            return []
+        img_infos = [
+            info
+            for info in page.get_image_info(xrefs=True)
+            if info.get("xref")
+            and float(info.get("width") or 0) >= min_width
+            and float(info.get("height") or 0) >= min_height
+        ]
+        candidate_images_total += len(img_infos)
+    if candidate_images_total == 0:
+        return []
+
+    GUIDES_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    # Remove any old extracted files for this doc_key before writing fresh ones
+    for old_file in GUIDES_IMAGE_DIR.glob(f"{doc_key}_p*.*"):
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
+
+    guide_pages: list[dict[str, Any]] = []
+    for page_no, page in enumerate(pdf, start=1):
+        img_infos = [
+            info
+            for info in page.get_image_info(xrefs=True)
+            if info.get("xref")
+            and float(info.get("width") or 0) >= min_width
+            and float(info.get("height") or 0) >= min_height
+        ]
+        if not img_infos:
+            continue
+        img_infos.sort(key=lambda info: (float(info["bbox"][1]), float(info["bbox"][0])))
+
+        text_blocks: list[tuple[float, float, str]] = []
+        for blk in page.get_text("blocks") or []:
+            if len(blk) >= 5 and blk[6] == 0:
+                cleaned_blk = _normalize_guide_title(str(blk[4]))
+                if cleaned_blk:
+                    text_blocks.append((float(blk[1]), float(blk[3]), cleaned_blk))
+        text_blocks.sort(key=lambda b: b[0])
+
+        prev_img_bottom = -1.0
+        for idx, info in enumerate(img_infos, start=1):
+            xref = int(info["xref"])
+            img_top = float(info["bbox"][1])
+            img_bottom = float(info["bbox"][3])
+
+            # Gather heading text positioned between the previous image and this image
+            heading_parts = [
+                txt
+                for y0, y1, txt in text_blocks
+                if y0 >= prev_img_bottom - 5.0 and y1 <= img_top + 15.0
+            ]
+            prev_img_bottom = img_bottom
+            title = " ".join(heading_parts).strip() or f"{_nfc(path.stem)} - Ảnh {idx}"
+
+            extracted = pdf.extract_image(xref)
+            if not extracted or not extracted.get("image"):
+                continue
+            ext = str(extracted.get("ext") or "png").lower()
+            if ext == "jpeg":
+                ext = "jpg"
+            if ext not in {"png", "jpg", "webp"}:
+                ext = "png"
+
+            img_filename = f"{doc_key}_p{page_no:02d}_i{idx:02d}.{ext}"
+            img_path = GUIDES_IMAGE_DIR / img_filename
+            img_path.write_bytes(extracted["image"])
+
+            ocr_text = ""
+            try:
+                ocr_text, _ = _parse_with_ocr_cache(img_path, cache_dir=cache_dir)
+            except Exception as exc:
+                logger.warning("Guide OCR failed for %s: %s", img_filename, exc)
+
+            # Add natural Vietnamese synonym for common typo "sài" -> "sử dụng" in searchable text
+            title_hint = f"{title} (sử dụng)" if "sài" in title.lower() else title
+            combined_parts = [f"## {title_hint}"]
+            if ocr_text:
+                combined_parts.append(ocr_text)
+            guide_pages.append(
+                {
+                    "text": "\n\n".join(combined_parts),
+                    "page": page_no,
+                    "image_url": f"{GUIDES_URL_PREFIX}/{img_filename}",
+                    "image_title": title,
+                    "is_guide_image": True,
+                }
+            )
+    return guide_pages
+
+
 def _read_pdf_pages(
     path: Path,
     *,
     file_hash: str | None = None,
     cache_dir: Path | None = None,
+    is_private: bool = False,
+    doc_key: str | None = None,
 ) -> list[dict[str, Any]]:
     try:
         import fitz  # PyMuPDF
 
         pages: list[dict[str, Any]] = []
         with fitz.open(path) as pdf:
+            if not is_private and doc_key:
+                guide_pages = _extract_pdf_guide_pages(
+                    pdf,
+                    path,
+                    is_private=is_private,
+                    doc_key=doc_key,
+                    cache_dir=cache_dir,
+                )
+                if guide_pages:
+                    logger.info(
+                        "Extracted %d visual guide image(s) from %s via PyMuPDF + OCR",
+                        len(guide_pages),
+                        path.name,
+                    )
+                    return guide_pages
             for page_no, page in enumerate(pdf, start=1):
                 text = (page.get_text("text") or "").strip()
                 if text:
@@ -220,12 +362,19 @@ def load_pages(
     *,
     file_hash: str | None = None,
     cache_dir: Path | None = None,
+    doc_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """Extract raw page dicts from a PDF, image (OCR), TXT, or Markdown source file."""
     if info.file_type == "image":
         return _read_image_pages(info.path, file_hash=file_hash, cache_dir=cache_dir)
     if info.file_type == "pdf":
-        return _read_pdf_pages(info.path, file_hash=file_hash, cache_dir=cache_dir)
+        return _read_pdf_pages(
+            info.path,
+            file_hash=file_hash,
+            cache_dir=cache_dir,
+            is_private=is_private_source_path(info.source_path),
+            doc_key=doc_key,
+        )
     return _read_text_pages(info.path)
 
 
@@ -233,20 +382,76 @@ def build_nodes(
     info: SourceFile, file_hash: str, embedder: E5Embedder
 ) -> list[TextNode]:
     """Read file and build LlamaIndex ``TextNode``s using ``functions.chunker``."""
-    pages = load_pages(info, file_hash=file_hash)
-    if not pages:
-        return []
-    chunks: list[ChunkerChunk] = chunk_pages(pages, max_chars=CHUNK_MAX_CHARS)
-    if not chunks:
-        return []
-
     doc_key = _doc_key(info.source_path)
     doc_title = _nfc(Path(info.source).stem)
     is_private = is_private_source_path(info.source_path)
     audience = detect_audience(info.source, info.source_path)
     indexed_at = datetime.now(UTC).isoformat(timespec="seconds")
 
-    nodes: list[TextNode] = []
+    pages = load_pages(info, file_hash=file_hash, doc_key=doc_key)
+    if not pages:
+        return []
+
+    # Visual guide PDFs: keep 1 cohesive chunk per screenshot so title, OCR text & image_url stay paired
+    if any(p.get("is_guide_image") for p in pages):
+        nodes: list[TextNode] = []
+        for idx, p in enumerate(pages):
+            content = str(p.get("text") or "").strip()
+            if not content:
+                continue
+            image_title = str(p.get("image_title") or "").strip()
+            image_url = str(p.get("image_url") or "").strip()
+            page_num = int(p["page"]) if p.get("page") is not None else 0
+            metadata: dict[str, Any] = {
+                "source": info.source,
+                "source_path": info.source_path,
+                "doc_title": doc_title,
+                "audience": audience,
+                "is_private": is_private,
+                "file_type": info.file_type,
+                "file_hash": file_hash,
+                "file_size": info.size,
+                "file_mtime_ns": str(info.mtime_ns),
+                "embedding_model": MODEL_ID,
+                "pipeline_version": PIPELINE_VERSION,
+                "indexed_at": indexed_at,
+                "chunk_index": idx,
+                "char_count": len(content),
+                "section_id": f"guide_{idx + 1}",
+                "part": 0,
+                "parts": 1,
+                "article": image_title,
+                "chapter": doc_title,
+                "section": image_title,
+                "page": page_num,
+                "page_end": page_num,
+                "image_url": image_url,
+                "image_title": image_title,
+            }
+            node = TextNode(
+                id_=f"{doc_key}-p{page_num:04d}-g{idx:04d}",
+                text=content,
+                metadata=metadata,
+                excluded_embed_metadata_keys=[
+                    k for k in metadata if k not in _EMBED_INCLUDED_KEYS
+                ],
+                excluded_llm_metadata_keys=[
+                    k
+                    for k in metadata
+                    if k not in {"source", "page", "page_end", "section", "article", "chapter"}
+                ],
+                metadata_template="{key}: {value}",
+                text_template="{metadata_str}\n{content}",
+                relationships={NodeRelationship.SOURCE: RelatedNodeInfo(node_id=doc_key)},
+            )
+            nodes.append(node)
+        return nodes
+
+    chunks: list[ChunkerChunk] = chunk_pages(pages, max_chars=CHUNK_MAX_CHARS)
+    if not chunks:
+        return []
+
+    nodes = []
     for chunk in chunks:
         content = chunk.text.strip()
         if not content:

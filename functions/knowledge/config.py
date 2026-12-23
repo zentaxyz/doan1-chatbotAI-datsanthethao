@@ -18,6 +18,9 @@ ONNX_CACHE_DIR = PROJECT_ROOT / "models" / "onnx"
 OCR_CACHE_DIR = PROJECT_ROOT / ".ocr_cache"
 OCR_BACKEND = "ocria-nano"
 OCR_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+GUIDES_IMAGE_DIR = PROJECT_ROOT / "frontend" / "guides"
+GUIDES_URL_PREFIX = "/static/guides"
+MAX_RESPONSE_IMAGES = 2
 
 MODEL_ID = "intfloat/multilingual-e5-small"
 E5_ONNX_MODEL_ID = "intfloat/multilingual-e5-small-int8"
@@ -166,3 +169,5 @@ class RetrievedChunk(TypedDict):
     audience: str
     source_path: str
     chunk_index: int
+    image_url: str
+    image_title: str

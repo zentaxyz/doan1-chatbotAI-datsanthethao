@@ -21,7 +21,12 @@ import ollama
 from cache import HybridResponseCache, get_cache_stats, get_hybrid_cache
 from functions.table_formatter import format_sql_tool_tables
 from tools.tool_definitions import get_tools_for_route
-from tools.tool_executor import RAG_EMPTY_MESSAGE, SOURCES_DELIMITER, execute_tool
+from tools.tool_executor import (
+    IMAGES_DELIMITER,
+    RAG_EMPTY_MESSAGE,
+    SOURCES_DELIMITER,
+    execute_tool,
+)
 from utils.telemetry import RequestTracer, bind_tracer, get_current_tracer
 
 logger = logging.getLogger(__name__)
@@ -1273,12 +1278,50 @@ def _should_fallback_to_rag(
     return False
 
 
+def _split_sources_and_images(
+    tool_output: str,
+) -> tuple[str, list[str], list[tuple[str, str]]]:
+    """Strip internal ``__SOURCES__`` and ``__IMAGES__`` blocks before sending text to LLM."""
+    content = tool_output
+    sources: list[str] = []
+    images: list[tuple[str, str]] = []
+    if SOURCES_DELIMITER in content:
+        content, raw_sources = content.split(SOURCES_DELIMITER, 1)
+        sources = [line.strip() for line in raw_sources.splitlines() if line.strip()]
+    if IMAGES_DELIMITER in content:
+        content, raw_images = content.split(IMAGES_DELIMITER, 1)
+        for line in raw_images.splitlines():
+            line = line.strip()
+            if not line or "\t" not in line:
+                continue
+            title, url = line.rsplit("\t", 1)
+            url = url.strip()
+            if url.startswith("/static/guides/"):
+                images.append((title.strip() or "Ảnh hướng dẫn", url))
+    return content, sources, images
+
+
 def _split_sources(tool_output: str) -> tuple[str, list[str]]:
-    if SOURCES_DELIMITER not in tool_output:
-        return tool_output, []
-    content, raw_sources = tool_output.split(SOURCES_DELIMITER, 1)
-    lines = [line.strip() for line in raw_sources.splitlines() if line.strip()]
-    return content, lines
+    content, sources, _ = _split_sources_and_images(tool_output)
+    return content, sources
+
+
+def _append_images(answer: str, images: list[tuple[str, str]]) -> str:
+    """Deterministically attach safe Markdown guide images without relying on the LLM."""
+    clean_answer = answer.strip()
+    if not images or "không tìm thấy thông tin liên quan" in clean_answer.lower():
+        return clean_answer
+    md_blocks: list[str] = []
+    seen_urls: set[str] = set()
+    for title, url in images:
+        if not url.startswith("/static/guides/") or url in seen_urls or url in clean_answer:
+            continue
+        seen_urls.add(url)
+        safe_alt = title.replace("[", "(").replace("]", ")")
+        md_blocks.append(f"![{safe_alt}]({url})")
+    if not md_blocks:
+        return clean_answer
+    return f"{clean_answer}\n\n" + "\n\n".join(md_blocks)
 
 
 def _append_sources(answer: str, sources: list[str]) -> str:
@@ -1694,6 +1737,7 @@ def _run_chatbot_with_tracer(
     tools_called: list[str] = []
     seen_tool_calls: set[tuple[str, str]] = set()
     knowledge_sources: list[str] = []
+    knowledge_images: list[tuple[str, str]] = []
     prompt_eval_counts: list[int] = []
     sql_tables: list[dict[str, Any]] = []
     context_chunks: list[str] = []
@@ -1797,8 +1841,9 @@ def _run_chatbot_with_tracer(
                     auth_context=auth_context,
                 )
                 tools_called.append("search_knowledge")
-                clean_result, sources = _split_sources(raw_result)
+                clean_result, sources, images = _split_sources_and_images(raw_result)
                 knowledge_sources.extend(sources)
+                knowledge_images.extend(images)
                 if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
                     context_chunks.append(clean_result)
                 used_tool = True
@@ -1825,8 +1870,9 @@ def _run_chatbot_with_tracer(
                 auth_context=auth_context,
             )
             tools_called.append("search_knowledge")
-            clean_result, sources = _split_sources(raw_result)
+            clean_result, sources, images = _split_sources_and_images(raw_result)
             knowledge_sources.extend(sources)
+            knowledge_images.extend(images)
             if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
                 context_chunks.append(clean_result)
             used_tool = True
@@ -1839,7 +1885,8 @@ def _run_chatbot_with_tracer(
             raw_answer = _sanitize_final_answer(
                 _rewrite_corrupted_answer(msg.content or "", "\n\n".join(context_chunks))
             )
-            final_answer = _append_sources(raw_answer, knowledge_sources)
+            answer_with_images = _append_images(raw_answer, knowledge_images)
+            final_answer = _append_sources(answer_with_images, knowledge_sources)
             clean_answer = _strip_sources_block(final_answer)
             _record_history_turn(history, user_message, final_answer)
 
@@ -1946,7 +1993,7 @@ def _run_chatbot_with_tracer(
             raw_result = execute_tool(name, args, auth_context=auth_context)
             tools_called.append(name)
             if name == "search_knowledge":
-                clean_result, sources = _split_sources(raw_result)
+                clean_result, sources, images = _split_sources_and_images(raw_result)
                 # 1x clean-query retry if LLM paraphrased poorly and got empty RAG
                 if (
                     clean_result.strip() == RAG_EMPTY_MESSAGE
@@ -1967,10 +2014,11 @@ def _run_chatbot_with_tracer(
                             {"query": retry_q},
                             auth_context=auth_context,
                         )
-                        clean_retry, sources_retry = _split_sources(raw_retry)
+                        clean_retry, sources_retry, images_retry = _split_sources_and_images(raw_retry)
                         if sources_retry or clean_retry.strip() != RAG_EMPTY_MESSAGE:
-                            clean_result, sources = clean_retry, sources_retry
+                            clean_result, sources, images = clean_retry, sources_retry, images_retry
                 knowledge_sources.extend(sources)
+                knowledge_images.extend(images)
                 if sources or clean_result.strip() != RAG_EMPTY_MESSAGE:
                     context_chunks.append(clean_result)
             else:
@@ -2006,8 +2054,9 @@ def _run_chatbot_with_tracer(
                     auth_context=auth_context,
                 )
                 tools_called.append("search_knowledge")
-                clean_rag, sources = _split_sources(raw_rag)
+                clean_rag, sources, images = _split_sources_and_images(raw_rag)
                 knowledge_sources.extend(sources)
+                knowledge_images.extend(images)
                 if sources or clean_rag.strip() != RAG_EMPTY_MESSAGE:
                     context_chunks.append(clean_rag)
                 supplement_blocks.append(

@@ -760,6 +760,16 @@ body {
   min-width: 0;
 }
 
+.assistant .bubble img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-top: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
 .assistant .bubble:has(.sql-table),
 .assistant .bubble:has(.sql-table-card) {
   max-width: min(86%, 880px);
