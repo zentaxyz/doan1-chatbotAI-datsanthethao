@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hmac
 import sqlite3
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,6 +51,15 @@ def connect_sqlite(db_path: str | Path | None = None) -> sqlite3.Connection:
 def _vi_lower(value: str | None) -> str | None:
     """Chuẩn hóa chữ thường hỗ trợ đầy đủ Unicode tiếng Việt cho tìm kiếm LIKE."""
     return value.casefold() if isinstance(value, str) else value
+
+
+def _vi_unaccent(value: str | None) -> str | None:
+    """Bỏ dấu tiếng Việt + chữ thường để fallback tìm kiếm không dấu (vd: 'golf long bien')."""
+    if not isinstance(value, str):
+        return value
+    s = value.replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", s)
+    return "".join(ch for ch in nfd if not unicodedata.combining(ch)).casefold()
 
 
 AI_SCHEMA_SQL = """
@@ -686,6 +696,7 @@ def get_ai_readonly_connection(db_path: str | Path | None = None) -> sqlite3.Con
     conn = sqlite3.connect(ro_uri, uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.create_function("vi_lower", 1, _vi_lower, deterministic=True)
+    conn.create_function("vi_unaccent", 1, _vi_unaccent, deterministic=True)
     conn.execute("PRAGMA query_only = ON")
     conn.set_authorizer(_ai_readonly_authorizer)
     return conn
