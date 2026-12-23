@@ -180,6 +180,14 @@ _OPPOSITE_TERM_GROUPS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"trước giờ"),
         re.compile(r"quá giờ|đánh thêm|chơi thêm"),
     ),
+    (
+        re.compile(r"đăng ký|tạo tài khoản|mở tài khoản"),
+        re.compile(r"đăng nhập"),
+    ),
+    (
+        re.compile(r"đăng ký|tạo tài khoản|mở tài khoản|đăng nhập"),
+        re.compile(r"quên mật khẩu|khôi phục mật khẩu|mất mật khẩu|đặt lại mật khẩu|lấy lại mật khẩu"),
+    ),
 )
 _UNIT_NUM_RES: dict[str, re.Pattern[str]] = {
     "hour": re.compile(r"(\d+)\s*(?:giờ|tiếng)\b"),

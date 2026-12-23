@@ -18,7 +18,7 @@ from llama_index.vector_stores.chroma import ChromaVectorStore
 
 from functions.chunker import strip_heading
 
-from ..config import ADMIN_AUDIENCE, MAX_SECTION_CHARS, PROJECT_ROOT
+from ..config import ADMIN_AUDIENCE, DEFAULT_AUDIENCE, MAX_SECTION_CHARS, PROJECT_ROOT
 from ..models.embedding import get_embed_model
 
 if TYPE_CHECKING:
@@ -264,7 +264,10 @@ def _merge_where(
     if not allow_private:
         clauses.append({"audience": {"$ne": ADMIN_AUDIENCE}})
     if audience:
-        clauses.append({"audience": audience})
+        if audience in {"khach_hang", "chu_san"}:
+            clauses.append({"audience": {"$in": [audience, DEFAULT_AUDIENCE]}})
+        else:
+            clauses.append({"audience": audience})
     if not clauses:
         return None
     if len(clauses) == 1:
