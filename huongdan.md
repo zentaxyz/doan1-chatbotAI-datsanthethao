@@ -168,7 +168,10 @@ Sau khi hoàn tất các bước cài đặt (Ollama đang chạy, Redis và Doc
   ```powershell
   uv run pytest
   ```
-
+- **Bắt buộc phải cài model quét ảnh(OCR):**
+  ```powershell
+  uv run python -c "from liteparse import models; models.pull('ocria-nano')"
+  ```
 ---
 
 ## 3. Xử lý các lỗi thường gặp (Troubleshooting)
