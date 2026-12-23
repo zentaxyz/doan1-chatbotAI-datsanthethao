@@ -590,7 +590,7 @@ async function sendMessage(e) {
   const loadingRow = appendTypingIndicator();
 
   try {
-    const res = await fetch("/api/chat", {
+    const res = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -599,15 +599,14 @@ async function sendMessage(e) {
       }),
     });
 
-    let data = {};
-    try {
-      data = await res.json();
-    } catch (_) {
-      data = {};
-    }
-    loadingRow.remove();
-
     if (!res.ok) {
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = {};
+      }
+      loadingRow.remove();
       if (res.status === 401 && roleSelect.value === "admin") {
         adminSession = null;
         localStorage.removeItem("sportai_current_user");
@@ -621,14 +620,71 @@ async function sendMessage(e) {
       );
       history.pop();
     } else {
-      const reply = data.reply || "";
-      const tables = Array.isArray(data.tables) ? data.tables : [];
-      appendMessage(reply, "assistant", tables);
-      const { body } = splitReplyAndSources(reply);
-      const compactAssistant = (body || reply).slice(0, MAX_HISTORY_ITEM_CHARS);
-      history.push({ role: "assistant", content: compactAssistant });
-      if (history.length > MAX_HISTORY_MESSAGES) {
-        history = history.slice(-MAX_HISTORY_MESSAGES);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let liveRow = null;
+      let liveBubble = null;
+      let streamedText = "";
+      let finalPayload = null;
+      let streamError = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() || "";
+
+        for (const rawEv of events) {
+          const line = rawEv.trim();
+          if (!line.startsWith("data:")) continue;
+          let evt = null;
+          try {
+            evt = JSON.parse(line.slice(5).trim());
+          } catch (_) {
+            continue;
+          }
+          if (evt.type === "token" && evt.content) {
+            if (!liveRow) {
+              loadingRow.remove();
+              liveRow = document.createElement("div");
+              liveRow.className = "message assistant";
+              const avatar = document.createElement("div");
+              avatar.className = "avatar";
+              avatar.textContent = "AI";
+              liveBubble = document.createElement("div");
+              liveBubble.className = "bubble md-body";
+              liveRow.append(avatar, liveBubble);
+              chatBox.appendChild(liveRow);
+            }
+            streamedText += evt.content;
+            liveBubble.textContent = streamedText;
+            chatBox.scrollTop = chatBox.scrollHeight;
+          } else if (evt.type === "done") {
+            finalPayload = evt;
+          } else if (evt.type === "error") {
+            streamError = evt;
+          }
+        }
+      }
+
+      if (loadingRow.parentNode) loadingRow.remove();
+      if (liveRow) liveRow.remove();
+
+      if (streamError) {
+        appendMessage(streamError.detail || "Đã xảy ra lỗi khi gọi AI.", "error");
+        history.pop();
+      } else {
+        const reply = (finalPayload && finalPayload.reply) || streamedText || "";
+        const tables = (finalPayload && Array.isArray(finalPayload.tables)) ? finalPayload.tables : [];
+        appendMessage(reply, "assistant", tables);
+        const { body } = splitReplyAndSources(reply);
+        const compactAssistant = (body || reply).slice(0, MAX_HISTORY_ITEM_CHARS);
+        history.push({ role: "assistant", content: compactAssistant });
+        if (history.length > MAX_HISTORY_MESSAGES) {
+          history = history.slice(-MAX_HISTORY_MESSAGES);
+        }
       }
     }
   } catch (err) {
