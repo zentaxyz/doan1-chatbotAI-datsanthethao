@@ -40,8 +40,8 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct").strip() or "qwen3:4b-instruct"
 OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192, min_value=1024)
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "60m").strip() or "60m"
-OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 560, min_value=64)
-OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 640, min_value=128)
+OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 440, min_value=64)
+OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 540, min_value=128)
 MAX_HISTORY_TURNS = _env_int("MAX_HISTORY_TURNS", 6, min_value=1)
 
 CACHEABLE_TOOLS: frozenset[str] = frozenset({"search_knowledge"})
@@ -427,7 +427,14 @@ _VENUE_IN_RULES_RE = re.compile(
 )
 _VENUE_RULE_KW_RE = re.compile(
     r"(?:giấy tờ|hỏng lưới|vỡ đồ|bồi thường|quần jean|áo\s+phông|áo\s+không\s+cổ|trang phục|"
-    r"hủy lịch|báo trước|mấy giờ|bao nhiêu tiếng|giày|nội quy|quy định\s+an\s+toàn)",
+    r"hủy lịch|báo trước|mấy giờ|bao nhiêu tiếng|giày|nội quy|quy định\s+an\s+toàn|"
+    r"huy\s+(?:san|lich)|bao\s+truoc|may\s+(?:h|gio)|noi\s+quy|trang\s+phuc|quan\s+jean)",
+    re.IGNORECASE,
+)
+_UNACCENTED_VENUE_RE = re.compile(
+    r"\bsan\s+(?:(?:bong da|bong ro|bong|cau long|pickleball|tennis|boi)\s+)?"
+    r"([a-z0-9][a-z0-9 ]{2,34}?)"
+    r"(?=\s+(?:ngay|thuong|cuoi|bao|truoc|may|gia|mo|dong|o\b|co\b|thi|va\b|h\b|gio|vay)|[?,.!]|$)",
     re.IGNORECASE,
 )
 _VENUE_SKIP_WORDS = (
@@ -467,6 +474,13 @@ def _extract_all_named_venues(text: str) -> list[str]:
             continue
         if cand not in out:
             out.append(cand)
+    # Fallback for unaccented Vietnamese queries (e.g. 'huy san golf long bien ngay thuong...')
+    if not out and _vietnamese_accent_ratio(text) < 0.04:
+        for m in _UNACCENTED_VENUE_RE.finditer(text.strip()):
+            cand = m.group(1).strip(" .!?,")
+            if len(cand) >= 4 and cand.casefold() not in {"nao", "do", "nay", "trong", "the thao"}:
+                if cand not in out:
+                    out.append(cand)
     return out
 
 
@@ -554,9 +568,14 @@ def _last_discussed_venue(recent_history: list[dict[str, Any]]) -> str | None:
         )
         if m_paren:
             return m_paren.group(1).strip()
-        for b in re.findall(r"\*\*([^*\n]{3,60})\*\*", content):
-            if re.search(r"sân|cung|pickleball|golf|badminton", b, re.IGNORECASE):
-                return b.strip()
+        for b in re.findall(r"\*\*([^*\n]{3,90})\*\*", content):
+            m_inner = re.search(
+                r"((?:Sân|Cung)\s+[^*:\n()]{3,60})", b, re.IGNORECASE
+            )
+            if m_inner:
+                return m_inner.group(1).strip(" .,:;-")
+            if re.search(r"pickleball|golf|badminton", b, re.IGNORECASE) and len(b) <= 50:
+                return b.strip(" .,:;-")
         rows = _table_first_cells(content)
         if len(rows) == 1:
             return rows[0]
@@ -624,6 +643,8 @@ def _extract_mixed_rag_query(user_message: str) -> str | None:
         r"bảo lưu|hoàn tiền", target, re.IGNORECASE
     ):
         return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn thời tiết xấu không thể sử dụng sân"
+    if re.search(r"trùng lịch", target, re.IGNORECASE) and not _PURE_AVAILABILITY_RE.search(target):
+        return "quyền lợi khách hàng khi bị trùng lịch đặt sân hoặc sân không thể cung cấp dịch vụ"
     return target
 
 
@@ -798,12 +819,18 @@ def _infer_sql_fallback(
             re.IGNORECASE,
         ):
             return "search_fields", _ordinal_search_args(user_message, ordinal_venue)
-    named_venue = _extract_named_venue(user_message)
+    named_venue = _extract_named_venue(user_message) or _extract_named_venue_any(
+        user_message
+    )
     if named_venue:
-        return (
-            "search_fields",
-            {"mode": "fields", "keyword": named_venue, "include_rules": False},
-        )
+        nv_args: dict[str, Any] = {
+            "mode": "fields",
+            "keyword": named_venue,
+            "include_rules": bool(_VENUE_RULE_KW_RE.search(user_message)),
+        }
+        if _PROMO_RE.search(user_message):
+            nv_args["include_events"] = True
+        return "search_fields", nv_args
     return None
 
 
@@ -956,11 +983,20 @@ def _sanitize_sql_tool_args(
                 not kw or any(d.casefold() not in kw.casefold() for d in matched_districts)
             ):
                 cleaned["keyword"] = "|".join(matched_districts)
-            elif not kw:
-                resolved = _resolve_ordinal_venue(
-                    user_message, recent_history
-                ) or _extract_named_venue_any(user_message)
-                if resolved:
+            else:
+                named_v = _extract_named_venue_any(user_message)
+                resolved = _resolve_ordinal_venue(user_message, recent_history)
+                if named_v and (
+                    not kw
+                    or (
+                        named_v.casefold() not in kw.casefold()
+                        and not _FIELD_ID_RE.match(kw)
+                    )
+                ):
+                    cleaned["keyword"] = named_v
+                elif _THAT_VENUE_RE.search(user_message) and resolved:
+                    cleaned["keyword"] = resolved
+                elif not kw and resolved:
                     cleaned["keyword"] = resolved
             if _PROMO_RE.search(user_message):
                 cleaned["include_events"] = True
@@ -1125,6 +1161,48 @@ _FOREIGN_TOKEN_GARBAGE_RE = re.compile(
 )
 
 
+_LEAKED_TOOL_NAME_RE = re.compile(
+    r"`?\b(?:search_knowledge|search_fields|get_bookings|search_customer|get_owner_info|tim_san_gan_nhat)\b`?",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_final_answer(raw_answer: str) -> str:
+    """Strip leaked internal tool names from user-facing replies."""
+    if not raw_answer:
+        return raw_answer
+    return _LEAKED_TOOL_NAME_RE.sub("hệ thống tra cứu", raw_answer)
+
+
+def _rewrite_corrupted_answer(raw_answer: str) -> str:
+    """Fix rare Qwen3 multilingual token slips (e.g. Thai/Turkish chars) with one fast retry."""
+    if not raw_answer or not _FOREIGN_TOKEN_GARBAGE_RE.search(raw_answer):
+        return raw_answer
+    try:
+        fix_res = ollama.chat(
+            model=MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": (
+                        "Viết lại đoạn trả lời sau hoàn toàn bằng tiếng Việt chuẩn, "
+                        "sửa đúng các ký tự ngoại ngữ bị lỗi mà vẫn giữ nguyên toàn bộ số liệu và ý nghĩa. "
+                        "Chỉ trả về đoạn văn đã sửa:\n\n" + raw_answer
+                    ),
+                }
+            ],
+            options={"temperature": 0.0, "num_ctx": OLLAMA_NUM_CTX, "num_predict": 320},
+            keep_alive=OLLAMA_KEEP_ALIVE,
+            think=False,
+        )
+        fixed = (fix_res.message.content or "").strip()
+        if fixed and not _FOREIGN_TOKEN_GARBAGE_RE.search(fixed):
+            return fixed
+    except Exception:
+        pass
+    return raw_answer
+
+
 def _is_cacheable_answer(clean_answer: str) -> bool:
     """Return True only when ``clean_answer`` is a valid, clean, non-refusal response."""
     text = clean_answer.strip()
@@ -1267,6 +1345,8 @@ def _rewrite_followup_query(
     """Viết lại câu hỏi nối tiếp thành câu độc lập khi chạy fallback ở hội thoại nhiều lượt."""
     if re.search(r"quá giờ|đánh thêm quá giờ", user_message, re.IGNORECASE):
         return "quy định sử dụng sân quá thời gian đã đặt và tính phí quá giờ"
+    if re.search(r"trùng lịch", user_message, re.IGNORECASE) and not _PURE_AVAILABILITY_RE.search(user_message):
+        return "quyền lợi khách hàng khi bị trùng lịch đặt sân hoặc sân không thể cung cấp dịch vụ"
     if not _is_followup_message(user_message, recent_history):
         return user_message
 
@@ -1597,7 +1677,7 @@ def _run_chatbot_with_tracer(
         messages.append(msg.model_dump(exclude_none=True))
 
         if not tool_calls:
-            raw_answer = msg.content or ""
+            raw_answer = _sanitize_final_answer(_rewrite_corrupted_answer(msg.content or ""))
             final_answer = _append_sources(raw_answer, knowledge_sources)
             clean_answer = _strip_sources_block(final_answer)
             _record_history_turn(history, user_message, final_answer)
@@ -1704,10 +1784,13 @@ def _run_chatbot_with_tracer(
                 # 1x clean-query retry if LLM paraphrased poorly and got empty RAG
                 if (
                     clean_result.strip() == RAG_EMPTY_MESSAGE
-                    and is_self_contained
                     and isinstance(args, dict)
                 ):
-                    retry_q = _extract_mixed_rag_query(user_message) or user_message
+                    retry_q = _extract_mixed_rag_query(user_message) or (
+                        user_message
+                        if is_self_contained
+                        else _rewrite_followup_query(user_message, recent_history)
+                    )
                     if str(args.get("query", "")).strip() != retry_q.strip():
                         print(
                             f"[Step {step + 1}] RAG Clean-Query Retry -> "
