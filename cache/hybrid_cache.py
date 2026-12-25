@@ -442,9 +442,18 @@ class HybridResponseCache:
         return self._reranker
 
     def _verify_candidate(
-        self, raw_query: str, normalized: str, matched_query: str
+        self,
+        raw_query: str,
+        normalized: str,
+        matched_query: str,
+        similarity: float | None = None,
     ) -> bool:
-        """Symmetric Jina verification: min(score(q, c), score(c, q)) >= threshold."""
+        """Dual-band symmetric Jina verification with semantic conflict guard.
+
+        - For ``0.85 <= E5 < 0.92``: require ``min(fwd, rev) >= threshold`` (strict).
+        - For ``E5 >= 0.92``: allow ``avg(fwd, rev) >= threshold`` and ``min(fwd, rev) >= 0.45``
+          to catch heavily reworded synonyms without increasing false positives.
+        """
         matched_norm = normalize_query(matched_query)
         if not matched_norm:
             return False
@@ -461,7 +470,11 @@ class HybridResponseCache:
         except Exception as exc:
             logger.warning("L2 reranker verification failed; rejecting candidate: %s", exc)
             return False
-        return min(fwd, rev) >= self.config.semantic_rerank_threshold
+        thr = self.config.semantic_rerank_threshold
+        if similarity is not None and similarity >= 0.92:
+            avg_score = (fwd + rev) / 2.0
+            return avg_score >= thr and min(fwd, rev) >= max(0.45, thr - 0.10)
+        return min(fwd, rev) >= thr
 
     def _embed_query_bytes(self, text: str) -> bytes | None:
         try:
@@ -749,7 +762,7 @@ class HybridResponseCache:
             if not answer:
                 continue
             matched_query = doc.get("query", "")
-            if not self._verify_candidate(raw_query, normalized, matched_query):
+            if not self._verify_candidate(raw_query, normalized, matched_query, similarity=similarity):
                 continue
 
             if doc_key:
