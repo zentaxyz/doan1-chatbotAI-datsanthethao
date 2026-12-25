@@ -143,7 +143,7 @@ def _format_events_table(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     rows = [
         [
             item.get("MaSan"),
-            item.get("TenSan"),
+            item.get("TenSan") or item.get("PhamVi"),
             item.get("TenSuKien"),
             item.get("NgayBatDau"),
             item.get("NgayKetThuc"),
