@@ -383,7 +383,9 @@ def _detect_ward(parts: list[str], district: str | None, province: str) -> str |
     return None
 
 
-def parse_address_components(raw_address: str | None) -> tuple[str | None, str | None, str]:
+def parse_address_components(
+    raw_address: str | None,
+) -> tuple[str | None, str | None, str]:
     """Extract normalized ``(ward, district, province)`` from a raw Vietnamese address."""
     if not raw_address or not str(raw_address).strip():
         return None, None, "Hà Nội"
@@ -398,7 +400,9 @@ def parse_address_components(raw_address: str | None) -> tuple[str | None, str |
     return ward, district, province
 
 
-def _district_fallback_coords(district: str | None, province: str) -> tuple[float, float]:
+def _district_fallback_coords(
+    district: str | None, province: str
+) -> tuple[float, float]:
     if district:
         key = _strip_admin_prefix(district).casefold()
         if key in DISTRICT_COORDS:
@@ -419,7 +423,9 @@ class WardDistrictGeocoder:
             user_agent="alobooking-chatbot-rag-sql-router/1.0",
             timeout=5,
         )
-        self.geo_cache: dict[tuple[str | None, str | None, str], tuple[float, float]] = {}
+        self.geo_cache: dict[
+            tuple[str | None, str | None, str], tuple[float, float]
+        ] = {}
         self._last_request_ts: float = 0.0
         self.network_calls: int = 0
         self.cache_hits: int = 0
@@ -437,7 +443,12 @@ class WardDistrictGeocoder:
             loc = self.geolocator.geocode(query, country_codes="vn")
             if loc is not None:
                 return round(float(loc.latitude), 6), round(float(loc.longitude), 6)
-        except (GeocoderTimedOut, GeocoderUnavailable, GeocoderServiceError, Exception) as exc:
+        except (
+            GeocoderTimedOut,
+            GeocoderUnavailable,
+            GeocoderServiceError,
+            Exception,
+        ) as exc:
             print(f"  [WARN] Nominatim failed for {query!r}: {exc}")
         return None
 
@@ -495,13 +506,17 @@ def ensure_columns(conn) -> None:
     conn.commit()
 
 
-def populate_database(db_path: Path = DB_PATH, *, use_network: bool = True) -> dict[str, int]:
+def populate_database(
+    db_path: Path = DB_PATH, *, use_network: bool = True
+) -> dict[str, int]:
     conn = connect_sqlite(db_path)
     geocoder = WardDistrictGeocoder(use_network=use_network, delay_seconds=1.0)
     try:
         ensure_columns(conn)
 
-        san_rows = conn.execute("SELECT MaSan, DiaChi FROM San ORDER BY MaSan").fetchall()
+        san_rows = conn.execute(
+            "SELECT MaSan, DiaChi FROM San ORDER BY MaSan"
+        ).fetchall()
         for row in san_rows:
             lat, lon = geocoder.resolve(row["DiaChi"])
             conn.execute(
@@ -509,7 +524,9 @@ def populate_database(db_path: Path = DB_PATH, *, use_network: bool = True) -> d
                 (lat, lon, row["MaSan"]),
             )
 
-        kh_rows = conn.execute("SELECT MaKhach, Diachi FROM KhachHang ORDER BY MaKhach").fetchall()
+        kh_rows = conn.execute(
+            "SELECT MaKhach, Diachi FROM KhachHang ORDER BY MaKhach"
+        ).fetchall()
         for row in kh_rows:
             lat, lon = geocoder.resolve(row["Diachi"])
             conn.execute(
@@ -545,7 +562,9 @@ def populate_database(db_path: Path = DB_PATH, *, use_network: bool = True) -> d
     }
     print("\n=== POPULATE COORDINATES SUMMARY ===")
     print(f"San        : {stats['san_populated']}/{stats['san_total']} populated")
-    print(f"KhachHang  : {stats['khach_hang_populated']}/{stats['khach_hang_total']} populated")
+    print(
+        f"KhachHang  : {stats['khach_hang_populated']}/{stats['khach_hang_total']} populated"
+    )
     print(
         f"Geo cache  : {stats['unique_geo_keys']} unique (ward, district, province) keys | "
         f"Nominatim calls={stats['network_calls']} | cache_hits={stats['cache_hits']} | "
