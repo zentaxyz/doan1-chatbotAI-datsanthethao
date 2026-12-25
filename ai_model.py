@@ -326,6 +326,13 @@ def _is_platform_policy_only_question(text: str) -> bool:
 def _is_strong_sql_lookup(text: str) -> bool:
     if _is_platform_policy_only_question(text):
         return False
+    # General policy questions mentioning "đối soát doanh thu" / "chu kỳ đối soát"
+    # (without explicit ID/date) are RAG policy lookups, not dynamic SQL revenue queries.
+    if (
+        re.search(r"đối soát\s+(?:doanh thu|tiền)|chu kỳ\s+đối soát", text, re.IGNORECASE)
+        and not _EXPLICIT_ENTITY_RE.search(text)
+    ):
+        return False
     return bool(_STRONG_SQL_LOOKUP_RE.search(text))
 
 
@@ -354,6 +361,11 @@ def _is_cache_eligible_query(
     if _is_greeting(user_message) or _is_strong_sql_lookup(user_message):
         return False
     if not recent_history:
+        return True
+    if not _FOLLOWUP_RE.search(user_message) and (
+        _is_rag_policy_intent(user_message)
+        or _is_platform_policy_only_question(user_message)
+    ):
         return True
     return not _is_followup_message(user_message, recent_history)
 
@@ -1082,6 +1094,38 @@ def _extract_event_date_filters(
         return {"days_ahead": max(1, min(days, 31))}
 
     return {}
+
+
+def _narrow_exact_venue_rows(raw_result: str, args: dict[str, Any]) -> str:
+    """When searching a specific venue name (not a district), drop address-only matches."""
+    if str(args.get("mode") or "fields").lower() != "fields":
+        return raw_result
+    kw = str(args.get("keyword") or "").strip()
+    if not kw or "|" in kw or _FIELD_ID_RE.match(kw):
+        return raw_result
+    if any(d.casefold() == kw.casefold() for d in _KNOWN_DISTRICTS):
+        return raw_result
+    try:
+        payload = json.loads(raw_result)
+    except Exception:
+        return raw_result
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) <= 1:
+        return raw_result
+    clean_kw = re.sub(r"^sân\s+", "", kw, flags=re.IGNORECASE).strip().casefold()
+    if not clean_kw:
+        return raw_result
+    name_matches = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and clean_kw in str(row.get("TenSan") or "").casefold()
+    ]
+    if len(name_matches) == 1:
+        payload["data"] = name_matches
+        payload["count"] = 1
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return raw_result
 
 
 def _sanitize_sql_tool_args(
@@ -1816,7 +1860,13 @@ def _run_chatbot_with_tracer(
             else final_system_prompt
         )
     if re.search(r"\btóm tắt\b", user_message, re.IGNORECASE):
-        final_system_prompt += "\n\nKhi tóm tắt, luôn nêu lại ngân sách/điều kiện ban đầu của người dùng nếu có trong lịch sử hội thoại."
+        active_num_predict = max(active_num_predict, 520)
+        final_system_prompt += (
+            "\n\nKhi tóm tắt: "
+            "(1) Giữ CHÍNH XÁC giờ mở cửa, giá thuê, địa chỉ và SĐT của TỪNG sân theo đúng thông tin đã hỏi (tuyệt đối không chép nhầm giờ/giá giữa 2 sân). "
+            "(2) Nếu có ngân sách nhóm, ghi luôn nhận xét phù hợp/không phù hợp ngân sách ngay dưới mục của từng sân trong phần 1 (ví dụ: 'Phù hợp ngân sách 250.000 đồng/giờ' dưới sân phù hợp). "
+            "(3) Kết thúc gọn gàng ngay sau mục đánh số cuối cùng (phần 5); TUYỆT ĐỐI KHÔNG viết thêm dòng kết luận, dòng dấu tích ✅ hay cảnh báo ⚠️ nào ở bên dưới."
+        )
     effective_history = list(recent_history)
 
     messages: list[dict[str, Any]] = [
@@ -1935,7 +1985,8 @@ def _run_chatbot_with_tracer(
                     "role": "system",
                     "content": (
                         "Bảng dữ liệu chi tiết đã được giao diện web hiển thị ngay bên dưới. "
-                        "CHỈ viết 1-2 câu tóm tắt ngắn gọn (số lượng tìm thấy, sân nổi bật/rẻ nhất/gần nhất nếu được hỏi). "
+                        "CHỈ viết 1-2 câu trả lời tự nhiên, đi thẳng vào thông tin khách hỏi. "
+                        "KHÔNG mở đầu bằng cụm máy móc như 'Tìm thấy 1 sân:' hay 'Tổng số 1 sân:' (chỉ nêu số lượng khi có từ 2 kết quả trở lên). "
                         "TUYỆT ĐỐI KHÔNG chép lại bảng Markdown hay liệt kê lại toàn bộ địa chỉ/giờ mở cửa/SĐT."
                     ),
                 }
@@ -2067,6 +2118,8 @@ def _run_chatbot_with_tracer(
                 fb_name, fb_args = sql_fb
                 print(f"[Step {step + 1}] Fallback Tool Call -> {fb_name}({fb_args})")
                 raw_result = execute_tool(fb_name, fb_args, auth_context=auth_context)
+                if fb_name == "search_fields" and isinstance(fb_args, dict):
+                    raw_result = _narrow_exact_venue_rows(raw_result, fb_args)
                 tools_called.append(fb_name)
                 context_chunks.append(raw_result)
                 sql_tables.extend(format_sql_tool_tables(fb_name, fb_args, raw_result))
@@ -2146,6 +2199,16 @@ def _run_chatbot_with_tracer(
             final_answer = _append_sources(answer_with_images, knowledge_sources)
             clean_answer = _strip_sources_block(final_answer)
             _record_history_turn(history, user_message, final_answer)
+
+            low_reply = clean_answer.lower()
+            if sql_tables and (
+                "không thể dự đoán" in low_reply
+                or "không cung cấp thông tin về thời tiết" in low_reply
+                or "không có dữ liệu dự báo" in low_reply
+                or "không tìm thấy thông tin" in low_reply
+                or "từ chối cung cấp" in low_reply
+            ):
+                sql_tables = []
 
             cache_written = False
             if (
@@ -2318,6 +2381,8 @@ def _run_chatbot_with_tracer(
                             if '"count":0' not in raw_retry_sql.replace(" ", ""):
                                 raw_result = raw_retry_sql
                                 args = retry_args
+                if name == "search_fields" and isinstance(args, dict):
+                    raw_result = _narrow_exact_venue_rows(raw_result, args)
                 clean_result = raw_result
                 sql_tables.extend(format_sql_tool_tables(name, args, raw_result))
                 context_chunks.append(clean_result)
