@@ -147,7 +147,7 @@ _PLATFORM_HOWTO_RE = re.compile(
     r"(?:chức năng|tính năng)\s+(?:(?:chính\s+)?(?:đang\s+)?(?:có\s+)?(?:ở\s+)?trên\s+)?(?:web|website|giao diện|hệ thống|sportai|alobooking)|"
     r"(?:web|website|giao diện|sportai|alobooking).*(?:chức năng|tính năng)|"
     r"hướng dẫn\s+(?:mình|tôi|em|bạn)?\s*(?:các\s+)?(?:chức năng|tính năng)|"
-    r"(?:hotline|số điện thoại\s+(?:tổng đài|hỗ trợ|liên hệ|cskh)|email\s+(?:hỗ trợ|liên hệ|chăm sóc))|"
+    r"(?:hotline|số điện thoại\s+(?:tổng đài|hỗ trợ|cskh)|email\s+(?:hỗ trợ|liên hệ|chăm sóc))|"
     r"cuộc trò chuyện mới)",
     re.IGNORECASE,
 )
