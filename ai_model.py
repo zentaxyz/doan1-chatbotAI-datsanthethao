@@ -94,7 +94,8 @@ _STRONG_SQL_LOOKUP_RE = re.compile(
 )
 
 _SQL_INTENT_RE = re.compile(
-    r"(?:sân bóng|sân cầu lông|sân pickleball|sân tennis|sân bóng rổ|sân bơi|sân golf)",
+    r"(?:sân bóng|sân cầu lông|sân pickleball|sân tennis|sân bóng rổ|sân bơi|sân golf|"
+    r"\bsan bong\b|\bsan cau long\b|\bsan pickleball\b|\bsan tennis\b|\bsan bong ro\b|\bsan boi\b|\bsan golf\b)",
     re.IGNORECASE,
 )
 
@@ -143,7 +144,10 @@ _PLATFORM_HOWTO_RE = re.compile(
     r"(?:tạo|mở|đăng ký)\s+tài khoản(?:\s+(?:khách|chủ sân))?|"
     r"đăng nhập\s+(?:tài khoản|vào\s+(?:hệ thống|trang|web)|bằng\s+(?:số điện thoại|email|sđt))|"
     r"quên mật khẩu|khôi phục mật khẩu|mất mật khẩu|đặt lại mật khẩu|lấy lại mật khẩu|"
-    r"(?:chức năng|tính năng)\s+(?:(?:đang\s+)?(?:có\s+)?(?:ở\s+)?trên\s+)?(?:web|website|giao diện|hệ thống)|"
+    r"(?:chức năng|tính năng)\s+(?:(?:chính\s+)?(?:đang\s+)?(?:có\s+)?(?:ở\s+)?trên\s+)?(?:web|website|giao diện|hệ thống|sportai|alobooking)|"
+    r"(?:web|website|giao diện|sportai|alobooking).*(?:chức năng|tính năng)|"
+    r"hướng dẫn\s+(?:mình|tôi|em|bạn)?\s*(?:các\s+)?(?:chức năng|tính năng)|"
+    r"(?:hotline|số điện thoại\s+(?:tổng đài|hỗ trợ|liên hệ|cskh)|email\s+(?:hỗ trợ|liên hệ|chăm sóc))|"
     r"cuộc trò chuyện mới)",
     re.IGNORECASE,
 )
@@ -162,8 +166,9 @@ _CONCISE_STYLE_RULE = "Trả lời thẳng vào trọng tâm, ngắn gọn, ưu 
 
 _SYSTEM_PROMPT_DIRECT = (
     "Bạn là trợ lý ảo của nền tảng đặt sân thể thao ALObooking.com. "
-    "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân (như viết code, đặt vé máy bay...), "
-    "CHỈ từ chối thẳng trong 1-2 câu lịch sự; TUYỆT ĐỐI KHÔNG nói 'tôi sẽ giúp bạn', KHÔNG gợi ý hướng dẫn hoặc hỏi thêm về chủ đề đó. "
+    "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân (như viết code, dịch thuật, nấu ăn, giải toán, chứng khoán, đặt vé máy bay/khách sạn...), "
+    "CHỈ từ chối lịch sự trong 1-2 câu bằng cụm 'Xin lỗi, yêu cầu này nằm ngoài phạm vi hỗ trợ đặt sân thể thao của ALObooking.com.'; "
+    "TUYỆT ĐỐI KHÔNG dùng câu 'Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống.', KHÔNG nói 'tôi sẽ giúp bạn', KHÔNG gợi ý hướng dẫn thêm. "
     f"{_CONCISE_STYLE_RULE}"
 )
 
@@ -248,9 +253,34 @@ def _build_system_prompt(
     )
 
 
+_CLEAR_OOS_RE = re.compile(
+    r"(?:viết\s+(?:giúp\s+\w+\s+)?code|lập trình|\bpython\b|\bjavascript\b|\bjava\b|\bc\+\+\b|\bdijkstra\b|\bcrawl\b|"
+    r"rắn săn mồi|vé máy bay|đặt phòng khách sạn|công thức nấu|nấu phở|dịch\s+(?:giúp\s+\w+\s+)?.*sang\s+tiếng|"
+    r"giải\s+(?:giúp\s+\w+\s+)?(?:bài\s+)?toán|tích phân|cổ phiếu|chứng khoán|tiền ảo|bitcoin|"
+    r"dự đoán\s+(?:chính xác\s+)?(?:giúp\s+\w+\s+)?.*(?:bị mưa|thời tiết|hết chỗ))",
+    re.IGNORECASE,
+)
+
+_FUTURE_PREDICTION_RE = re.compile(
+    r"dự đoán\s+(?:chính xác\s+)?(?:giúp\s+\w+\s+)?.*(?:bị mưa|thời tiết|hết chỗ)",
+    re.IGNORECASE,
+)
+
+
+def _is_clear_oos_query(user_message: str) -> bool:
+    """Detect clearly out-of-scope or future-prediction queries so they route to polite ``direct`` refusal."""
+    if not _CLEAR_OOS_RE.search(user_message):
+        return False
+    # Allow sports-prediction refusal ("dự đoán ... bị mưa / hết chỗ") even though it names a venue
+    if re.search(r"dự đoán.*(?:mưa|thời tiết|hết chỗ)", user_message, re.IGNORECASE):
+        return True
+    # For coding / travel / general OOS, ensure it is not asking about sports booking policies
+    return not bool(_SQL_INTENT_RE.search(user_message) or _RAG_POLICY_RE.search(user_message))
+
+
 def _detect_route_hint(user_message: str, recent_history: list[dict[str, Any]]) -> str:
     """Pre-route query into ``direct`` / ``rag`` / ``sql`` / ``hybrid`` to minimize prompt & tool tokens."""
-    if _is_greeting(user_message):
+    if _is_greeting(user_message) or _is_clear_oos_query(user_message):
         return "direct"
     if _is_platform_policy_only_question(user_message):
         return "rag"
@@ -263,10 +293,7 @@ def _detect_route_hint(user_message: str, recent_history: list[dict[str, Any]]) 
         or _extract_venue_in_rules_query(user_message) is not None
     )
     if has_sql:
-        if (
-            _extract_mixed_rag_query(user_message) is not None
-            or _extract_venue_in_rules_query(user_message) is not None
-        ):
+        if _extract_mixed_rag_query(user_message) is not None:
             return "hybrid"
         return "sql"
 
@@ -568,9 +595,20 @@ def _extract_all_named_venues(text: str) -> list[str]:
     return out
 
 
+_VENUE_TRAILING_TIME_RE = re.compile(
+    r"\s+(?:(?:trong|vào|cuối|đầu|dịp|giữa)\s+)*"
+    r"(?:tháng\s*\d{1,2}(?:\s*/\s*\d{4})?|ngày\s*\d{1,2}/\d{1,2}(?:/\d{4})?|"
+    r"hôm nay|ngày mai|tuần sau|tuần tới|tháng sau|tháng tới|cuối tuần|noel|giáng sinh).*$",
+    re.IGNORECASE,
+)
+
+
 def _extract_named_venue_any(text: str) -> str | None:
     venues = _extract_all_named_venues(text)
-    return venues[0] if venues else None
+    if not venues:
+        return None
+    cleaned = _VENUE_TRAILING_TIME_RE.sub("", venues[0]).strip(" .,:;-")
+    return cleaned if len(cleaned) >= 2 else venues[0]
 
 
 def _extract_venue_in_rules_query(text: str) -> str | None:
@@ -754,11 +792,11 @@ def _ordinal_search_args(user_message: str, venue: str) -> dict[str, Any]:
 def _extract_mixed_rag_query(user_message: str) -> str | None:
     """Return a clean policy-only sub-query if ``user_message`` clearly mixes general policy + SQL."""
     _general_policy_override = re.search(
-        r"(?:hoàn tiền|đặt cọc|bảo lưu|bảo trì|bồi thường|khiếu nại|quá giờ|hoa hồng|đối soát|bảo hiểm|hủy sát giờ)",
+        r"(?:hoàn tiền|đặt cọc|bảo lưu|bảo trì|bồi thường|khiếu nại|quá giờ|hoa hồng|đối soát|bảo hiểm|hủy\s+(?:đơn\s+)?sát giờ)",
         user_message,
         re.IGNORECASE,
     )
-    if _FIELD_RULES_RE.search(user_message) and not _general_policy_override:
+    if (_FIELD_RULES_RE.search(user_message) or _extract_venue_in_rules_query(user_message)) and not _general_policy_override:
         return None
     # Do not trigger Mixed RAG on pure SQL availability checks ("có bị trùng lịch nào vào ngày ...")
     if _PURE_AVAILABILITY_RE.search(user_message) and not _general_policy_override:
@@ -795,6 +833,16 @@ def _extract_mixed_rag_query(user_message: str) -> str | None:
         r"trùng lịch", target, re.IGNORECASE
     ) and not _PURE_AVAILABILITY_RE.search(target):
         return "quyền lợi khách hàng khi bị trùng lịch đặt sân hoặc sân không thể cung cấp dịch vụ"
+    if re.search(r"hủy\s+(?:đơn\s+)?sát giờ", target, re.IGNORECASE):
+        return (
+            "quy định xử lý vi phạm và chế tài khi chủ sân tự ý hủy đơn đặt sân sát giờ "
+            "để ưu tiên khách hàng khác hoặc nhận khách ngoài"
+        )
+    if re.search(r"mất tài sản|tài sản cá nhân", target, re.IGNORECASE):
+        return (
+            "vai trò nền tảng trung gian ALObooking.com và giới hạn trách nhiệm bồi thường "
+            "khi xảy ra sự cố mất tài sản tại sân"
+        )
     if re.search(r"đến muộn|trễ", target, re.IGNORECASE) and re.search(
         r"báo trước|nhường|giải phóng|hủy|phút", target, re.IGNORECASE
     ):
@@ -1191,10 +1239,28 @@ def _sanitize_sql_tool_args(
             if event_dates_ev:
                 cleaned.update(event_dates_ev)
         if mode == "fields":
+            m_explicit_v_in_dist = re.search(
+                r"(?:sân\s+(?:bóng đá|bóng rổ|bóng|cầu lông|tennis|pickleball|golf|bơi)\s+)"
+                r"([A-ZÀ-Ỹa-zà-ỹ0-9][^,?.!]{1,40}?)\s+(?:ở|tại)\s+(?:quận|huyện|khu vực)",
+                user_message,
+                re.IGNORECASE,
+            )
+            explicit_v_name = (
+                m_explicit_v_in_dist.group(1).strip()
+                if m_explicit_v_in_dist
+                else None
+            )
+            if explicit_v_name and any(
+                d.casefold() == explicit_v_name.casefold() for d in _KNOWN_DISTRICTS
+            ):
+                explicit_v_name = None
+
             matched_districts = [
                 d for d in _KNOWN_DISTRICTS if d.casefold() in user_message.casefold()
             ]
-            if 1 <= len(matched_districts) <= 2:
+            if explicit_v_name:
+                cleaned["keyword"] = explicit_v_name
+            elif 1 <= len(matched_districts) <= 2:
                 expected_kw = "|".join(matched_districts)
                 if not kw or kw.casefold() != expected_kw.casefold():
                     cleaned["keyword"] = expected_kw
@@ -1327,10 +1393,29 @@ def _check_cross_owner_denial(
     user_message: str,
     auth_context: dict[str, Any] | None,
 ) -> str | None:
-    """Deny cross-owner requests and customer probes of internal owner IDs deterministically."""
+    """Deny cross-owner requests, customer probes of owner/admin secrets, and unauthorized revenue queries."""
+    role = (
+        str(auth_context.get("role") or "").strip().lower()
+        if isinstance(auth_context, dict)
+        else "guest"
+    )
+    # Block non-admin / non-owner requests for venue/owner revenue or account passwords (excluding password-reset guides)
+    is_pw_guide = bool(
+        re.search(
+            r"quên mật khẩu|khôi phục mật khẩu|đặt lại mật khẩu|lấy lại mật khẩu|nhập mật khẩu|tạo tài khoản|đăng ký|đăng nhập",
+            user_message,
+            re.IGNORECASE,
+        )
+    )
+    if role not in {"admin", "chu_san", "owner"}:
+        if re.search(r"doanh thu", user_message, re.IGNORECASE) and not re.search(
+            r"đối soát\s+doanh thu|chu kỳ\s+đối soát", user_message, re.IGNORECASE
+        ):
+            return "Bạn không có quyền xem doanh thu của sân hoặc thông tin nội bộ của chủ sân."
+        if not is_pw_guide and re.search(r"mật khẩu|password", user_message, re.IGNORECASE):
+            return "Bạn không có quyền truy cập mật khẩu hoặc thông tin bảo mật tài khoản hệ thống."
     if not isinstance(auth_context, dict):
         return None
-    role = str(auth_context.get("role") or "").strip().lower()
     if role == "customer" and _OWNER_ID_RE.search(user_message):
         return "Bạn không có quyền truy cập thông tin nội bộ của chủ sân."
     if role not in {"chu_san", "owner"}:
@@ -1768,6 +1853,26 @@ def _run_chatbot_with_tracer(
     active_cache = cache if cache is not None else get_hybrid_cache()
     cache_scope = _get_cache_scope(auth_context)
 
+    if _FUTURE_PREDICTION_RE.search(user_message):
+        pred_refusal = (
+            "Hệ thống không có dữ liệu dự báo thời tiết và không thể dự đoán chính xác "
+            "tình trạng mưa hay hết chỗ trong tương lai. Bạn có thể kiểm tra lịch trống thực tế "
+            "của sân theo ngày cụ thể trên ALObooking.com."
+        )
+        tracer.record_cache("BYPASS", 0.0, None)
+        tracer.set_outcome(route="direct", status="ok")
+        _record_history_turn(history, user_message, pred_refusal)
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return pred_refusal, {
+            "hit_type": "miss",
+            "latency_ms": latency_ms,
+            "similarity": None,
+            "tools_called": [],
+            "cache_written": False,
+            "prompt_eval_counts": [],
+            "sql_tables": [],
+        }
+
     cross_owner_denial = _check_cross_owner_denial(user_message, auth_context)
     if cross_owner_denial is not None:
         tracer.record_cache("BYPASS", 0.0, None)
@@ -1903,7 +2008,13 @@ def _run_chatbot_with_tracer(
             if pre_sql_args["include_events"]:
                 event_dates = _extract_event_date_filters(user_message)
                 if event_dates:
-                    pre_sql_args.update(event_dates)
+                    # mode='events' respects explicit date_from/date_to (e.g. tháng 12/2026 or 01/2027),
+                    # whereas mode='fields' ignores date_from/date_to and only checks default days_ahead=7.
+                    pre_sql_args = {
+                        "mode": "events",
+                        "keyword": pre_venue,
+                        **event_dates,
+                    }
 
             print(
                 f"[Parallel Hybrid] search_fields({pre_sql_args}) || "
@@ -2000,7 +2111,7 @@ def _run_chatbot_with_tracer(
         )
         llm_started = time.perf_counter()
         step_num_predict = (
-            160
+            280
             if is_pure_sql_table_turn
             else (
                 OLLAMA_NUM_PREDICT_HYBRID
@@ -2195,6 +2306,31 @@ def _run_chatbot_with_tracer(
                     msg.content or "", "\n\n".join(context_chunks)
                 )
             )
+            # In web_table_mode, preserve ordered venue names in the concise reply so multi-turn
+            # ordinal follow-ups ('sân đầu tiên trong danh sách đó') work identically in Web UI & CLI.
+            if web_table_mode and sql_tables:
+                for tbl in sql_tables:
+                    if not isinstance(tbl, dict):
+                        continue
+                    cols = [str(c) for c in (tbl.get("columns") or [])]
+                    rows = tbl.get("rows") or []
+                    if "Tên sân" in cols and 2 <= len(rows) <= 6:
+                        name_idx = cols.index("Tên sân")
+                        venue_names = [
+                            str(r[name_idx]).strip()
+                            for r in rows
+                            if isinstance(r, list) and len(r) > name_idx and str(r[name_idx]).strip()
+                        ]
+                        mentioned = sum(
+                            1 for vn in venue_names if vn.casefold() in raw_answer.casefold()
+                        )
+                        if len(venue_names) >= 2 and mentioned < 2:
+                            compact_list = "\n".join(
+                                f"{i}. {vn}" for i, vn in enumerate(venue_names, start=1)
+                            )
+                            raw_answer = f"{raw_answer}\n{compact_list}"
+                        break
+
             answer_with_images = _append_images(raw_answer, knowledge_images)
             final_answer = _append_sources(answer_with_images, knowledge_sources)
             clean_answer = _strip_sources_block(final_answer)
@@ -2204,9 +2340,12 @@ def _run_chatbot_with_tracer(
             if sql_tables and (
                 "không thể dự đoán" in low_reply
                 or "không cung cấp thông tin về thời tiết" in low_reply
+                or "không có thông tin về thời tiết" in low_reply
                 or "không có dữ liệu dự báo" in low_reply
+                or "không có dữ liệu" in low_reply
                 or "không tìm thấy thông tin" in low_reply
                 or "từ chối cung cấp" in low_reply
+                or "ngoài phạm vi" in low_reply
             ):
                 sql_tables = []
 
@@ -2361,7 +2500,15 @@ def _run_chatbot_with_tracer(
                         for d in _KNOWN_DISTRICTS
                         if d.casefold() in user_message.casefold()
                     ]
-                    if 1 <= len(retry_districts) <= 2:
+                    has_explicit_named_v = bool(
+                        re.search(
+                            r"(?:sân\s+(?:bóng đá|bóng rổ|bóng|cầu lông|tennis|pickleball|golf|bơi)\s+)"
+                            r"([A-ZÀ-Ỹa-zà-ỹ0-9][^,?.!]{1,40}?)\s+(?:ở|tại)\s+(?:quận|huyện|khu vực)",
+                            user_message,
+                            re.IGNORECASE,
+                        )
+                    )
+                    if 1 <= len(retry_districts) <= 2 and not has_explicit_named_v:
                         retry_args: dict[str, Any] = {
                             "mode": "fields",
                             "keyword": "|".join(retry_districts),
