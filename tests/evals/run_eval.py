@@ -204,7 +204,8 @@ def run_evaluation(
     import ai_model
     import functions.knowledge.utils as rag_utils
     import tools.tool_executor as tool_exec
-    from cache import get_hybrid_cache
+    from dataclasses import replace as dc_replace
+    from cache import HybridResponseCache, load_cache_config
     from functions.knowledge import (
         DEFAULT_MIN_SCORE,
         DEFAULT_RERANK_MIN_SCORE,
@@ -232,8 +233,18 @@ def run_evaluation(
     get_reranker()
     get_retriever()
 
-    cache = get_hybrid_cache()
-    if cache is None or not cache.enabled or cache.circuit_open:
+    # Isolated Redis eval namespace & RediSearch index (keeps production DB0 & 30 curated FAQs untouched;
+    # note: Redis 8 RediSearch FT.CREATE requires db=0, so namespace/index isolation gives 100% separation + full L2).
+    base_cfg = load_cache_config()
+    eval_cache_cfg = dc_replace(
+        base_cfg,
+        exact_prefix="rag:eval:exact:",
+        semantic_prefix="rag:eval:semantic:",
+        semantic_index_name="idx:rag_eval_semantic",
+        version_tag="eval_sandbox",
+    )
+    cache = HybridResponseCache(eval_cache_cfg)
+    if not cache.enabled or cache.circuit_open:
         raise RuntimeError(
             "Redis HybridResponseCache is unavailable or circuit_open; start Redis before running evals."
         )
@@ -241,7 +252,10 @@ def run_evaluation(
     flushed_keys = 0
     if flush_cache:
         flushed_keys = cache.invalidate_rag_cache()
-        print(f"[EVAL] Cleared Redis RAG cache ({flushed_keys} keys invalidated).", flush=True)
+        print(
+            f"[EVAL] Cleared isolated Redis eval cache ({flushed_keys} keys in rag:eval:*; production cache untouched).",
+            flush=True,
+        )
 
     all_kb_sources, public_kb_sources, indexed_public, indexed_all = _inspect_knowledge_inventory()
     git_branch, git_commit = _git_info()
@@ -259,6 +273,7 @@ def run_evaluation(
         "ollama_num_ctx": ai_model.OLLAMA_NUM_CTX,
         "web_table_mode": web_table_mode,
         "redis_flushed": flush_cache,
+        "redis_namespace": "rag:eval:* (idx:rag_eval_semantic)",
         "redis_keys_invalidated": flushed_keys,
         "redis_semantic_threshold": getattr(cache.config, "semantic_threshold", None),
         "rag_min_score": DEFAULT_MIN_SCORE,
