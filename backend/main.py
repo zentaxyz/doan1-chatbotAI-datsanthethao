@@ -46,6 +46,7 @@ from cache import (
     get_hybrid_cache,
     get_user_profile_cache,
     sanitize_profile_payload,
+    seed_faq_cache,
     set_user_profile_cache,
 )
 from database import (
@@ -367,6 +368,13 @@ def _warmup_runtime() -> None:
             mode = "L1+L2 Semantic" if semantic_ok else "L1 Exact only"
             print(
                 f"[WARMUP] Redis Hybrid Cache: ONLINE ({mode}, maxmemory={maxmem}, policy={policy}).",
+                flush=True,
+            )
+            seed_rep = seed_faq_cache(cache)
+            print(
+                f"[WARMUP] Curated FAQ Seed: status={seed_rep['status']} "
+                f"seeded={seed_rep['seeded']} skipped={seed_rep['skipped']} "
+                f"failed={seed_rep['failed']} ttl={seed_rep.get('ttl_seconds', 'n/a')}s.",
                 flush=True,
             )
         except (redis.RedisError, OSError) as exc:

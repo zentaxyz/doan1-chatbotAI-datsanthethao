@@ -6,6 +6,7 @@ import threading
 from typing import Any
 
 from .config import CacheConfig, compute_default_version_tag, load_cache_config
+from .faq_seeder import DEFAULT_FAQ_SEED_PATH, DEFAULT_FAQ_TTL_SECONDS, seed_faq_cache
 from .hybrid_cache import (
     CacheLookupResult,
     HybridResponseCache,
@@ -50,6 +51,8 @@ def get_cache_stats() -> dict[str, Any]:
 __all__ = [
     "CacheConfig",
     "CacheLookupResult",
+    "DEFAULT_FAQ_SEED_PATH",
+    "DEFAULT_FAQ_TTL_SECONDS",
     "HybridResponseCache",
     "compute_default_version_tag",
     "detect_query_audience",
@@ -57,6 +60,7 @@ __all__ = [
     "get_hybrid_cache",
     "invalidate_rag_cache",
     "load_cache_config",
+    "seed_faq_cache",
     "CUSTOMER_PROFILE_FIELDS",
     "OWNER_PROFILE_FIELDS",
     "USER_PROFILE_TTL_SECONDS",

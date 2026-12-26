@@ -606,7 +606,13 @@ class HybridResponseCache:
             pass
 
     def _set_exact(
-        self, exact_key: str, query: str, answer: str, sources: Sequence[str]
+        self,
+        exact_key: str,
+        query: str,
+        answer: str,
+        sources: Sequence[str],
+        *,
+        ttl_seconds: int | None = None,
     ) -> bool:
         payload = json.dumps(
             {
@@ -617,11 +623,16 @@ class HybridResponseCache:
             },
             ensure_ascii=False,
         )
+        effective_ttl = (
+            max(1, int(ttl_seconds))
+            if ttl_seconds is not None
+            else self.config.ttl_seconds
+        )
         try:
             self._client.set(
                 exact_key,
                 payload.encode("utf-8"),
-                ex=self.config.ttl_seconds,
+                ex=effective_ttl,
             )
             return True
         except redis.RedisError as exc:
@@ -868,6 +879,8 @@ class HybridResponseCache:
         *,
         query_vector_bytes: bytes | None = None,
         scope: str | None = None,
+        ttl_seconds: int | None = None,
+        audience: str | None = None,
     ) -> bool:
         """Write a validated static RAG response into L1 Exact and L2 Semantic caches."""
         if not self.enabled:
@@ -881,9 +894,20 @@ class HybridResponseCache:
         if not normalized or not clean_answer:
             return False
 
+        effective_ttl = (
+            max(1, int(ttl_seconds))
+            if ttl_seconds is not None
+            else self.config.ttl_seconds
+        )
         clean_sources = list(dict.fromkeys(str(s).strip() for s in sources if str(s).strip()))
         exact_key = self._exact_key(normalized, scope=scope)
-        l1_ok = self._set_exact(exact_key, query.strip(), clean_answer, clean_sources)
+        l1_ok = self._set_exact(
+            exact_key,
+            query.strip(),
+            clean_answer,
+            clean_sources,
+            ttl_seconds=effective_ttl,
+        )
 
         l2_ok = False
         if self.semantic_enabled and not self.circuit_open and self._ensure_semantic_index():
@@ -898,7 +922,11 @@ class HybridResponseCache:
             )
             if vec_bytes is not None:
                 sem_key = self._semantic_key(normalized, scope=scope)
-                audience = detect_query_audience(normalized)
+                resolved_audience = (
+                    audience.strip().lower()
+                    if isinstance(audience, str) and audience.strip() in {"chung", "khach_hang", "chu_san"}
+                    else detect_query_audience(normalized)
+                )
                 ver_tag = self._scope_version_tag(scope)
                 try:
                     pipe = self._client.pipeline(transaction=False)
@@ -910,13 +938,13 @@ class HybridResponseCache:
                             "sources": json.dumps(
                                 clean_sources, ensure_ascii=False
                             ).encode("utf-8"),
-                            "audience": audience.encode("utf-8"),
+                            "audience": resolved_audience.encode("utf-8"),
                             "version": ver_tag.encode("utf-8"),
                             "created_at": str(time.time()).encode("utf-8"),
                             "embedding": vec_bytes,
                         },
                     )
-                    pipe.expire(sem_key, self.config.ttl_seconds)
+                    pipe.expire(sem_key, effective_ttl)
                     pipe.execute()
                     l2_ok = True
                 except redis.RedisError as exc:
