@@ -20,6 +20,14 @@ _MONEY_KEYS = frozenset(
 )
 
 
+def _fmt_name_code(name: Any, code: Any) -> str | None:
+    n = str(name or "").strip()
+    c = str(code or "").strip()
+    if n and c:
+        return f"{n} ({c})"
+    return n or c or None
+
+
 def _escape_cell(value: Any) -> str:
     if value is None:
         return "—"
@@ -196,8 +204,8 @@ def _format_booking_detail(item: dict[str, Any]) -> list[dict[str, Any]]:
     tables: list[dict[str, Any]] = []
     field_map = [
         ("Mã phiếu", item.get("MaPhieu")),
-        ("Khách hàng", f"{item.get('TenKhach', '')} ({item.get('MaKhach', '')})".strip(" ()")),
-        ("Sân", f"{item.get('TenSan', '')} ({item.get('MaSan', '')})".strip(" ()")),
+        ("Khách hàng", _fmt_name_code(item.get("TenKhach"), item.get("MaKhach"))),
+        ("Sân", _fmt_name_code(item.get("TenSan"), item.get("MaSan"))),
         ("Loại sân", item.get("TenLoaiSan")),
         ("Ngày đặt", item.get("NgayDat")),
         ("Ngày sử dụng", item.get("NgaySuDung")),
@@ -258,8 +266,8 @@ def _format_availability(item: dict[str, Any]) -> dict[str, Any] | None:
 
 def _format_stats(item: dict[str, Any]) -> dict[str, Any] | None:
     stat_labels = [
-        ("Chủ sân", f"{item.get('TenChuSan', '')} ({item.get('MaChuSan', '')})".strip(" ()") if item.get("MaChuSan") else None),
-        ("Khách hàng", f"{item.get('TenKhach', '')} ({item.get('MaKhach', '')})".strip(" ()") if item.get("MaKhach") else None),
+        ("Chủ sân", _fmt_name_code(item.get("TenChuSan"), item.get("MaChuSan")) if item.get("MaChuSan") else None),
+        ("Khách hàng", _fmt_name_code(item.get("TenKhach"), item.get("MaKhach")) if item.get("MaKhach") else None),
         ("Số lượng sân quản lý", item.get("SoLuongSan")),
         ("Tổng số phiếu", item.get("TongSoPhieu")),
         ("Phiếu chờ duyệt", item.get("SoPhieuChoDuyet")),

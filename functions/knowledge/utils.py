@@ -314,7 +314,7 @@ _GUIDE_ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("reset", re.compile(r"quên mật khẩu|khôi phục mật khẩu|mất mật khẩu|đặt lại mật khẩu|lấy lại mật khẩu", re.IGNORECASE)),
     ("register", re.compile(r"đăng ký|tạo tài khoản|mở tài khoản", re.IGNORECASE)),
     ("login", re.compile(r"đăng nhập", re.IGNORECASE)),
-    ("web", re.compile(r"chức năng.*(?:web|website|giao diện)|tính năng.*(?:web|website|giao diện)|cuộc trò chuyện mới|cách dùng.*web|sử dụng.*web|sài.*web|xài.*web", re.IGNORECASE)),
+    ("web", re.compile(r"chức năng.*(?:web|website|giao diện|alobooking|sportai)|tính năng.*(?:web|website|giao diện|alobooking|sportai)|(?:web|website|giao diện|alobooking|sportai).*(?:chức năng|tính năng)|cuộc trò chuyện mới|cách dùng.*web|sử dụng.*web|sài.*web|xài.*web", re.IGNORECASE)),
 )
 _GUIDE_OWNER_RE = re.compile(r"chủ sân|\bmst\b|mã số thuế|quản lý sân", re.IGNORECASE)
 _GUIDE_CUSTOMER_RE = re.compile(r"khách hàng|khách đặt sân|tài khoản khách", re.IGNORECASE)
