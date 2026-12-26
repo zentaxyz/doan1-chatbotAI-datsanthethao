@@ -3,7 +3,7 @@
 Security invariants:
 - Keyed strictly by ``user:profile:{role}:{user_id}`` with sanitized identifiers.
 - Strict field allowlists: NEVER caches ``MatKhau`` or coordinates (``ViDo``, ``KinhDo``).
-- Fixed TTL of 30 minutes (1800s), plus immediate deletion on logout / account switch.
+- TTL of 1 hour (3600s, refreshed on active session), plus immediate deletion on logout / account switch.
 - Wrapped in ``try/except`` so Redis outages degrade gracefully without crashing login/chat.
 """
 
@@ -18,7 +18,7 @@ from .hybrid_cache import HybridResponseCache
 
 logger = logging.getLogger(__name__)
 
-USER_PROFILE_TTL_SECONDS = 1800  # 30 minutes
+USER_PROFILE_TTL_SECONDS = 3600  # 1 hour
 _USER_PROFILE_PREFIX = "user:profile:"
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 

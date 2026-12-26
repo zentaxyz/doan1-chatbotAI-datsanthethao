@@ -49,7 +49,29 @@ OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192, min_value=1024)
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "60m").strip() or "60m"
 OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 440, min_value=64)
 OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 540, min_value=128)
+OLLAMA_TIMEOUT_SECONDS = _env_int("OLLAMA_TIMEOUT_SECONDS", 60, min_value=5)
 MAX_HISTORY_TURNS = _env_int("MAX_HISTORY_TURNS", 6, min_value=1)
+
+_ORIG_OLLAMA_CHAT = ollama.chat
+_OLLAMA_CLIENT: ollama.Client | None = None
+_OLLAMA_CLIENT_LOCK = threading.Lock()
+
+
+def get_ollama_client() -> ollama.Client:
+    """Process-wide persistent ``ollama.Client`` with HTTP Keep-Alive and explicit timeout."""
+    global _OLLAMA_CLIENT
+    if _OLLAMA_CLIENT is None:
+        with _OLLAMA_CLIENT_LOCK:
+            if _OLLAMA_CLIENT is None:
+                _OLLAMA_CLIENT = ollama.Client(timeout=float(OLLAMA_TIMEOUT_SECONDS))
+    return _OLLAMA_CLIENT
+
+
+def _ollama_chat(**kwargs: Any) -> Any:
+    """Call Ollama chat via persistent HTTP client (delegates to ``ollama.chat`` when mocked)."""
+    if ollama.chat is not _ORIG_OLLAMA_CHAT:
+        return ollama.chat(**kwargs)
+    return get_ollama_client().chat(**kwargs)
 
 CACHEABLE_TOOLS: frozenset[str] = frozenset({"search_knowledge"})
 _UNCACHEABLE_ANSWER_PHRASES: tuple[str, ...] = (
@@ -1557,7 +1579,7 @@ def _rewrite_corrupted_answer(raw_answer: str, context_text: str = "") -> str:
         else ""
     )
     try:
-        fix_res = ollama.chat(
+        fix_res = _ollama_chat(
             model=MODEL,
             messages=[
                 {
@@ -1677,7 +1699,7 @@ def _summarize_overflow_history(overflow_messages: list[dict[str, Any]]) -> str 
     )
     summary_text = ""
     try:
-        res = ollama.chat(
+        res = _ollama_chat(
             model=MODEL,
             messages=[{"role": "user", "content": summary_prompt}],
             options={
@@ -1758,7 +1780,7 @@ def _rewrite_followup_query(
     )
 
     try:
-        res = ollama.chat(
+        res = _ollama_chat(
             model=MODEL,
             messages=[{"role": "user", "content": rewrite_prompt}],
             options={"temperature": 0.0, "num_ctx": OLLAMA_NUM_CTX, "num_predict": 128},
@@ -2143,7 +2165,7 @@ def _run_chatbot_with_tracer(
                 comp_cnt = None
                 prompt_dur_ns = None
                 eval_dur_ns = None
-                stream_resp = ollama.chat(**chat_kwargs, stream=True)
+                stream_resp = _ollama_chat(**chat_kwargs, stream=True)
                 for part in stream_resp:
                     delta = getattr(getattr(part, "message", None), "content", "") or ""
                     if delta:
@@ -2186,7 +2208,7 @@ def _run_chatbot_with_tracer(
                 tool_calls = None
                 response = None
             else:
-                response = ollama.chat(**chat_kwargs)
+                response = _ollama_chat(**chat_kwargs)
         except Exception:
             logger.exception("Ollama chat request failed at step %d", step + 1)
             tracer.set_outcome(route=_classify_route(tools_called), status="error")

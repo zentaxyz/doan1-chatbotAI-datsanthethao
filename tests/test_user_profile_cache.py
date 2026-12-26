@@ -106,7 +106,7 @@ def test_login_caches_profile_switches_and_deletes_old_cache(monkeypatch):
         assert "ViDo" not in cached_kh1
         assert "KinhDo" not in cached_kh1
 
-        # Verify TTL is <= 30 minutes (1800s) and > 0
+        # Verify TTL is <= 1 hour (3600s) and > 0
         key_kh1 = profile_cache_key("customer", "KH001")
         ttl = get_hybrid_cache()._client.ttl(key_kh1)
         assert 0 < ttl <= USER_PROFILE_TTL_SECONDS

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import logging
 import os
@@ -20,9 +21,10 @@ if str(BASE_DIR) not in sys.path:
 import ollama
 import redis
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
 
 from ai_model import (
     MAX_HISTORY_TURNS,
@@ -37,6 +39,7 @@ from ai_model import (
     bind_stream_callback,
     bind_web_table_mode,
     chatbot_with_meta,
+    get_ollama_client,
 )
 from backend.logs_dashboard import router as logs_router
 from cache import (
@@ -45,6 +48,7 @@ from cache import (
     get_cache_stats,
     get_hybrid_cache,
     get_user_profile_cache,
+    profile_cache_key,
     sanitize_profile_payload,
     seed_faq_cache,
     set_user_profile_cache,
@@ -96,13 +100,124 @@ _HIT_TYPE_LABELS = {
 
 _SESSION_COOKIE_NAME = "sportai_admin_session"
 _SESSION_TTL_SECONDS = 8 * 3600
+_ADMIN_SESSION_REDIS_PREFIX = "auth:session:admin:"
 _SESSIONS_LOCK = threading.Lock()
 _AUTH_SESSIONS: dict[str, dict[str, Any]] = {}
 
 _USER_SESSION_COOKIE_NAME = "sportai_user_session"
-_USER_SESSION_TTL_SECONDS = USER_PROFILE_TTL_SECONDS  # 30 minutes
+_USER_SESSION_TTL_SECONDS = USER_PROFILE_TTL_SECONDS  # 1 hour
+_USER_SESSION_REDIS_PREFIX = "auth:session:user:"
 _USER_SESSIONS_LOCK = threading.Lock()
 _USER_SESSIONS: dict[str, dict[str, Any]] = {}
+
+RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "1").strip() != "0"
+RATE_LIMIT_WINDOW_SECONDS = max(10, int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")))
+RATE_LIMIT_CHAT_PER_MIN = max(5, int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "30")))
+RATE_LIMIT_AUTH_PER_MIN = max(5, int(os.getenv("RATE_LIMIT_AUTH_PER_MIN", "20")))
+
+
+class _SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by client IP / session."""
+
+    def __init__(self, window_seconds: int = 60) -> None:
+        self.window_seconds = float(window_seconds)
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, key: str, limit: int) -> bool:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            q = self._hits.get(key)
+            if q is None:
+                q = deque()
+                self._hits[key] = q
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            # Periodic cleanup to bound memory across many transient clients
+            if len(self._hits) > 2048:
+                stale = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._hits.pop(k, None)
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+_RATE_LIMITER = _SlidingWindowRateLimiter(window_seconds=RATE_LIMIT_WINDOW_SECONDS)
+_CHAT_RATE_LIMIT_PATHS = frozenset({"/api/chat", "/api/chat/stream"})
+_AUTH_RATE_LIMIT_PATHS = frozenset(
+    {
+        "/api/auth/login",
+        "/api/auth/user-login",
+        "/api/auth/register",
+        "/api/auth/register-owner",
+    }
+)
+
+
+def _get_session_redis_client() -> Any | None:
+    """Reuse the shared Redis connection pool when online (graceful RAM fallback when offline)."""
+    try:
+        cache = get_hybrid_cache()
+        if cache is None or not cache.enabled or cache.circuit_open:
+            return None
+        return getattr(cache, "_client", None)
+    except Exception:
+        return None
+
+
+def _redis_session_set(key: str, payload: dict[str, Any], ttl_seconds: int) -> None:
+    client = _get_session_redis_client()
+    if client is None:
+        return
+    try:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        client.set(key, raw, ex=max(60, int(ttl_seconds)))
+    except Exception as exc:
+        logger.debug("Redis session SET skipped (%s): %s", key, exc)
+
+
+def _redis_session_get_and_refresh(
+    key: str,
+    ttl_seconds: int,
+    *,
+    also_refresh_key: str | None = None,
+) -> dict[str, Any] | None:
+    client = _get_session_redis_client()
+    if client is None:
+        return None
+    try:
+        raw = client.get(key)
+        if not raw:
+            return None
+        data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+        if not isinstance(data, dict):
+            return None
+        # Sliding TTL: keep active Tailscale/mobile sessions alive while in use
+        ttl = max(60, int(ttl_seconds))
+        client.expire(key, ttl)
+        if also_refresh_key:
+            client.expire(also_refresh_key, ttl)
+        return data
+    except Exception as exc:
+        logger.debug("Redis session GET skipped (%s): %s", key, exc)
+        return None
+
+
+def _redis_session_delete(key: str) -> None:
+    client = _get_session_redis_client()
+    if client is None:
+        return
+    try:
+        client.delete(key)
+    except Exception as exc:
+        logger.debug("Redis session DEL skipped (%s): %s", key, exc)
 
 
 def _get_user_session(request: Request) -> dict[str, Any] | None:
@@ -110,6 +225,27 @@ def _get_user_session(request: Request) -> dict[str, Any] | None:
     if not token:
         return None
     now = time.time()
+    redis_key = f"{_USER_SESSION_REDIS_PREFIX}{token}"
+    # 1) Try Redis first (persists across server restarts, Sliding TTL 1h)
+    session_data = _redis_session_get_and_refresh(redis_key, _USER_SESSION_TTL_SECONDS)
+    if session_data is not None and session_data.get("role") and session_data.get("user_id"):
+        prof_key = profile_cache_key(session_data["role"], session_data["user_id"])
+        if prof_key:
+            client = _get_session_redis_client()
+            if client is not None:
+                try:
+                    client.expire(prof_key, _USER_SESSION_TTL_SECONDS)
+                except Exception:
+                    pass
+        with _USER_SESSIONS_LOCK:
+            _USER_SESSIONS[token] = {
+                "role": session_data["role"],
+                "user_id": session_data["user_id"],
+                "expires_at": now + _USER_SESSION_TTL_SECONDS,
+            }
+        return dict(_USER_SESSIONS[token])
+
+    # 2) Fallback to in-memory dict (when Redis is offline)
     with _USER_SESSIONS_LOCK:
         session = _USER_SESSIONS.get(token)
         if session is None:
@@ -118,6 +254,7 @@ def _get_user_session(request: Request) -> dict[str, Any] | None:
             _USER_SESSIONS.pop(token, None)
             delete_user_profile_cache(session["role"], session["user_id"])
             return None
+        session["expires_at"] = now + _USER_SESSION_TTL_SECONDS
         return dict(session)
 
 
@@ -125,9 +262,14 @@ def _clear_user_session_and_cache(request: Request, response: Response) -> None:
     token = request.cookies.get(_USER_SESSION_COOKIE_NAME)
     old_session: dict[str, Any] | None = None
     if token:
+        redis_key = f"{_USER_SESSION_REDIS_PREFIX}{token}"
+        old_session = _redis_session_get_and_refresh(redis_key, _USER_SESSION_TTL_SECONDS)
+        _redis_session_delete(redis_key)
         with _USER_SESSIONS_LOCK:
-            old_session = _USER_SESSIONS.pop(token, None)
-    if old_session is not None:
+            mem_old = _USER_SESSIONS.pop(token, None)
+            if old_session is None:
+                old_session = mem_old
+    if old_session is not None and old_session.get("role") and old_session.get("user_id"):
         delete_user_profile_cache(old_session["role"], old_session["user_id"])
     response.delete_cookie(key=_USER_SESSION_COOKIE_NAME, path="/")
 
@@ -153,17 +295,23 @@ def _establish_user_session_and_cache(
     norm_id = user_id.strip().upper()
     token = secrets.token_urlsafe(32)
     now = time.time()
+    session_payload = {
+        "role": role,
+        "user_id": norm_id,
+        "expires_at": now + _USER_SESSION_TTL_SECONDS,
+    }
+    _redis_session_set(
+        f"{_USER_SESSION_REDIS_PREFIX}{token}",
+        {"role": role, "user_id": norm_id},
+        _USER_SESSION_TTL_SECONDS,
+    )
     with _USER_SESSIONS_LOCK:
         expired = [k for k, v in _USER_SESSIONS.items() if v["expires_at"] <= now]
         for k in expired:
             old = _USER_SESSIONS.pop(k, None)
             if old is not None:
                 delete_user_profile_cache(old["role"], old["user_id"])
-        _USER_SESSIONS[token] = {
-            "role": role,
-            "user_id": norm_id,
-            "expires_at": now + _USER_SESSION_TTL_SECONDS,
-        }
+        _USER_SESSIONS[token] = session_payload
     response.set_cookie(
         key=_USER_SESSION_COOKIE_NAME,
         value=token,
@@ -183,15 +331,23 @@ def _establish_user_session_and_cache(
 def _create_admin_session(admin_info: dict[str, str]) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
+    redis_payload = {
+        "ma_admin": admin_info["ma_admin"],
+        "quyen": admin_info["quyen"],
+        "role": admin_info["role"],
+    }
+    _redis_session_set(
+        f"{_ADMIN_SESSION_REDIS_PREFIX}{token}",
+        redis_payload,
+        _SESSION_TTL_SECONDS,
+    )
     with _SESSIONS_LOCK:
         # Opportunistic cleanup of expired sessions
         expired = [k for k, v in _AUTH_SESSIONS.items() if v["expires_at"] <= now]
         for k in expired:
             _AUTH_SESSIONS.pop(k, None)
         _AUTH_SESSIONS[token] = {
-            "ma_admin": admin_info["ma_admin"],
-            "quyen": admin_info["quyen"],
-            "role": admin_info["role"],
+            **redis_payload,
             "expires_at": now + _SESSION_TTL_SECONDS,
         }
     return token
@@ -202,6 +358,20 @@ def _get_admin_session(request: Request) -> dict[str, Any] | None:
     if not token:
         return None
     now = time.time()
+    redis_key = f"{_ADMIN_SESSION_REDIS_PREFIX}{token}"
+    # 1) Try Redis first (persists across server restarts, Sliding TTL 8h)
+    session_data = _redis_session_get_and_refresh(redis_key, _SESSION_TTL_SECONDS)
+    if session_data is not None and session_data.get("ma_admin") and session_data.get("role"):
+        with _SESSIONS_LOCK:
+            _AUTH_SESSIONS[token] = {
+                "ma_admin": session_data["ma_admin"],
+                "quyen": session_data.get("quyen", "ADMIN"),
+                "role": session_data["role"],
+                "expires_at": now + _SESSION_TTL_SECONDS,
+            }
+        return dict(_AUTH_SESSIONS[token])
+
+    # 2) Fallback to in-memory dict (when Redis is offline)
     with _SESSIONS_LOCK:
         session = _AUTH_SESSIONS.get(token)
         if session is None:
@@ -209,6 +379,7 @@ def _get_admin_session(request: Request) -> dict[str, Any] | None:
         if session["expires_at"] <= now:
             _AUTH_SESSIONS.pop(token, None)
             return None
+        session["expires_at"] = now + _SESSION_TTL_SECONDS
         return dict(session)
 
 
@@ -216,6 +387,7 @@ def _delete_admin_session(request: Request) -> None:
     token = request.cookies.get(_SESSION_COOKIE_NAME)
     if not token:
         return
+    _redis_session_delete(f"{_ADMIN_SESSION_REDIS_PREFIX}{token}")
     with _SESSIONS_LOCK:
         _AUTH_SESSIONS.pop(token, None)
 
@@ -387,7 +559,7 @@ def _warmup_runtime() -> None:
         print(f"[WARMUP] Cache initialization warning: {exc}", flush=True)
 
     try:
-        ollama.chat(
+        get_ollama_client().chat(
             model=OLLAMA_MODEL,
             messages=[{"role": "user", "content": "ok"}],
             options={"num_ctx": OLLAMA_NUM_CTX, "num_predict": 1},
@@ -440,8 +612,47 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Chatbot Đặt Sân Thể Thao", lifespan=lifespan)
 
 
+class _SelectiveGZipMiddleware:
+    """Compress JSON/HTML/static payloads (>= 1KB) while keeping SSE streaming unbuffered."""
+
+    def __init__(self, asgi_app: Any, minimum_size: int = 1000) -> None:
+        self._app = asgi_app
+        self._gzip = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") == "/api/chat/stream":
+            await self._app(scope, receive, send)
+            return
+        await self._gzip(scope, receive, send)
+
+
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1000)
+
+
 @app.middleware("http")
-async def add_security_headers(request: Request, call_next) -> Response:
+async def add_security_headers_and_rate_limit(request: Request, call_next) -> Response:
+    if RATE_LIMIT_ENABLED and request.method == "POST":
+        path = request.url.path
+        if path in _CHAT_RATE_LIMIT_PATHS or path in _AUTH_RATE_LIMIT_PATHS:
+            client_host = request.client.host if request.client else "unknown"
+            session_tok = (
+                request.cookies.get(_USER_SESSION_COOKIE_NAME)
+                or request.cookies.get(_SESSION_COOKIE_NAME)
+            )
+            bucket = "chat" if path in _CHAT_RATE_LIMIT_PATHS else "auth"
+            limit = (
+                RATE_LIMIT_CHAT_PER_MIN
+                if bucket == "chat"
+                else RATE_LIMIT_AUTH_PER_MIN
+            )
+            client_key = f"{bucket}:{session_tok or client_host}"
+            if not _RATE_LIMITER.allow(client_key, limit):
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": "Bạn đang gửi yêu cầu quá nhanh, vui lòng chờ vài giây rồi thử lại."
+                    },
+                )
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")

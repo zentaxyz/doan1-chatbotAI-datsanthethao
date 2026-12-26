@@ -40,10 +40,13 @@ def _ai_readonly_authorizer(
 
 
 def connect_sqlite(db_path: str | Path | None = None) -> sqlite3.Connection:
-    """Kết nối SQLite tiêu chuẩn (đọc/ghi)."""
+    """Kết nối SQLite tiêu chuẩn (đọc/ghi) tối ưu cho truy cập đa thiết bị đồng thời."""
     target = Path(db_path) if db_path is not None else DB_PATH
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
@@ -693,10 +696,11 @@ def get_ai_readonly_connection(db_path: str | Path | None = None) -> sqlite3.Con
     """Kết nối SQLite chỉ đọc dành riêng cho AI SQL Tools (chặn Admin, cột MatKhau, ghi/xóa)."""
     target = Path(db_path) if db_path is not None else DB_PATH
     ro_uri = f"{target.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(ro_uri, uri=True, check_same_thread=False)
+    conn = sqlite3.connect(ro_uri, uri=True, check_same_thread=False, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.create_function("vi_lower", 1, _vi_lower, deterministic=True)
     conn.create_function("vi_unaccent", 1, _vi_unaccent, deterministic=True)
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA query_only = ON")
     conn.set_authorizer(_ai_readonly_authorizer)
     return conn
