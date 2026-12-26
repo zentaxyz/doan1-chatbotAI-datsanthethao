@@ -814,39 +814,18 @@ def _extract_mixed_rag_query(user_message: str) -> str | None:
     )
     if m_clause and _MIXED_RAG_POLICY_RE.search(m_clause.group(1)):
         target = m_clause.group(1).strip()
-    # Canonical policy phrasing so short noisy Mixed clauses clear the 0.4 rerank threshold
+    # Keep only borderline canonical phrasing rules; the cleaned PDFs now score >= 0.52-0.84 natively
     if re.search(r"quá giờ|đánh thêm quá giờ", target, re.IGNORECASE):
         return "quy định sử dụng sân quá thời gian đã đặt và tính phí quá giờ"
-    if re.search(r"bảo trì", target, re.IGNORECASE) and re.search(
-        r"vé tháng|định kỳ|quyền lợi|hoàn tiền|đổi lịch|bảo lưu", target, re.IGNORECASE
-    ):
-        return "quyền lợi khách hàng khi sân đóng cửa bảo trì trong thời gian đã đăng ký gói định kỳ hoặc hoàn tiền đổi lịch"
-    if re.search(
-        r"mưa\s+(?:ngập|lớn|to)|thời tiết\s+xấu|giông bão", target, re.IGNORECASE
-    ):
-        return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn thời tiết xấu không thể sử dụng sân"
-    if re.search(r"chờ xác nhận", target, re.IGNORECASE) and re.search(
-        r"trừ|chuyển khoản|cọc|giữ chỗ", target, re.IGNORECASE
-    ):
-        return "đã chuyển khoản đặt cọc nhưng web vẫn báo chờ xác nhận thì đã giữ chỗ thành công chưa"
     if re.search(
         r"trùng lịch", target, re.IGNORECASE
     ) and not _PURE_AVAILABILITY_RE.search(target):
         return "quyền lợi khách hàng khi bị trùng lịch đặt sân hoặc sân không thể cung cấp dịch vụ"
-    if re.search(r"hủy\s+(?:đơn\s+)?sát giờ", target, re.IGNORECASE):
-        return (
-            "quy định xử lý vi phạm và chế tài khi chủ sân tự ý hủy đơn đặt sân sát giờ "
-            "để ưu tiên khách hàng khác hoặc nhận khách ngoài"
-        )
     if re.search(r"mất tài sản|tài sản cá nhân", target, re.IGNORECASE):
         return (
             "vai trò nền tảng trung gian ALObooking.com và giới hạn trách nhiệm bồi thường "
             "khi xảy ra sự cố mất tài sản tại sân"
         )
-    if re.search(r"đến muộn|trễ", target, re.IGNORECASE) and re.search(
-        r"báo trước|nhường|giải phóng|hủy|phút", target, re.IGNORECASE
-    ):
-        return "quy định đến muộn quá 15 phút không thông báo trước sân có bị hủy hoặc nhường cho đội khác không"
     return target
 
 
@@ -1727,18 +1706,6 @@ def _rewrite_followup_query(
         r"trùng lịch", user_message, re.IGNORECASE
     ) and not _PURE_AVAILABILITY_RE.search(user_message):
         return "quyền lợi khách hàng khi bị trùng lịch đặt sân hoặc sân không thể cung cấp dịch vụ"
-    if re.search(r"đến muộn|trễ", user_message, re.IGNORECASE) and re.search(
-        r"báo trước|nhường|giải phóng|hủy|phút", user_message, re.IGNORECASE
-    ):
-        return "quy định đến muộn quá 15 phút không thông báo trước sân có bị hủy hoặc nhường cho đội khác không"
-    if re.search(
-        r"mưa\s+(?:ngập|lớn|to)|thời tiết\s+xấu|giông bão", user_message, re.IGNORECASE
-    ):
-        return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn thời tiết xấu không thể sử dụng sân"
-    if re.search(r"chờ xác nhận", user_message, re.IGNORECASE) and re.search(
-        r"trừ|chuyển khoản|cọc|giữ chỗ", user_message, re.IGNORECASE
-    ):
-        return "đã chuyển khoản đặt cọc nhưng web vẫn báo chờ xác nhận thì đã giữ chỗ thành công chưa"
     if not _is_followup_message(user_message, recent_history):
         return user_message
 
