@@ -260,9 +260,11 @@ def _handle_search_knowledge(
     allowed_audiences = (VALID_AUDIENCES | {"admin"}) if is_admin else VALID_AUDIENCES
     safe_audience = audience if audience in allowed_audiences else None
     # Keep public owner policy lookup working for guests (auth is None),
-    # while preventing a logged-in customer from being misrouted to owner-only chunks (e.g. G1-Q3).
+    # while preventing a logged-in customer or owner from being misrouted to the opposite audience.
     if auth is not None and auth[0] == "customer" and safe_audience == "chu_san":
         safe_audience = "khach_hang"
+    elif auth is not None and auth[0] == "chu_san" and safe_audience == "khach_hang":
+        safe_audience = "chu_san"
 
     results = search_knowledge(
         query=clean_query,
