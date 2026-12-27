@@ -16,6 +16,7 @@ from ..config import (
     ONNX_CACHE_DIR,
     RERANK_BATCH_SIZE,
     RERANK_MAX_TOKENS,
+    RERANK_ONNX_THREADS,
     RERANKER_MODEL_ID,
     RERANKER_ONNX_FILE,
     RERANKER_ONNX_MODEL_ID,
@@ -53,10 +54,11 @@ class JinaReranker:
         self,
         cache_dir: str | Path | None = None,
         max_length: int = RERANK_MAX_TOKENS,
-        threads: int | None = None,
+        threads: int | None = RERANK_ONNX_THREADS,
     ) -> None:
         self.device = "cpu"
         self.max_length = max_length
+        self.threads = threads
         target_cache = str(Path(cache_dir) if cache_dir is not None else ONNX_CACHE_DIR)
         started = time.perf_counter()
         try:
@@ -73,8 +75,9 @@ class JinaReranker:
         except Exception as exc:
             raise EmbeddingError(f"Cannot load ONNX reranker: {exc}") from exc
         logger.info(
-            "ONNX Jina reranker ready (max_len=%d, cpu) in %.2fs",
+            "ONNX Jina reranker ready (max_len=%d, threads=%s, cpu) in %.2fs",
             max_length,
+            threads,
             time.perf_counter() - started,
         )
 
