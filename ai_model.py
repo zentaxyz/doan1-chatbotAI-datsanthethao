@@ -186,6 +186,7 @@ _SYSTEM_PROMPT_RAG = (
     "KHÔNG tự ghi tên file hay mục 'Nguồn:'; KHÔNG nhắc tên tool kỹ thuật. "
     "Văn bản từ OCR có thể lỗi dấu nhẹ, dựa ngữ cảnh để hiểu đúng và chỉ liệt kê ĐÚNG các chức năng/bước có trong kết quả tra cứu (KHÔNG tự bịa ví dụ giá tiền, dịch vụ hay bước ngoài tài liệu; hệ thống tự đính kèm ảnh minh họa). "
     "Nếu câu hỏi ngoài phạm vi đặt sân (viết code, đặt vé máy bay...), từ chối lịch sự và KHÔNG gợi ý hỗ trợ thêm. "
+    "Với câu hỏi đúng/sai hoặc có/không, mở đầu trực tiếp bằng kết luận rõ ràng (Có / Không / Đúng / Không đúng) trước khi giải thích ngắn gọn. "
     'Nếu không có thông tin phù hợp, trả lời đúng câu: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống." '
     f"{_CONCISE_STYLE_RULE}"
 )
@@ -281,7 +282,9 @@ def _is_clear_oos_query(user_message: str) -> bool:
     if re.search(r"dự đoán.*(?:mưa|thời tiết|hết chỗ)", user_message, re.IGNORECASE):
         return True
     # For coding / travel / general OOS, ensure it is not asking about sports booking policies
-    return not bool(_SQL_INTENT_RE.search(user_message) or _RAG_POLICY_RE.search(user_message))
+    return not bool(
+        _SQL_INTENT_RE.search(user_message) or _RAG_POLICY_RE.search(user_message)
+    )
 
 
 def _detect_route_hint(user_message: str, recent_history: list[dict[str, Any]]) -> str:
@@ -361,10 +364,9 @@ def _is_strong_sql_lookup(text: str) -> bool:
         return False
     # General policy questions mentioning "đối soát doanh thu" / "chu kỳ đối soát"
     # (without explicit ID/date) are RAG policy lookups, not dynamic SQL revenue queries.
-    if (
-        re.search(r"đối soát\s+(?:doanh thu|tiền)|chu kỳ\s+đối soát", text, re.IGNORECASE)
-        and not _EXPLICIT_ENTITY_RE.search(text)
-    ):
+    if re.search(
+        r"đối soát\s+(?:doanh thu|tiền)|chu kỳ\s+đối soát", text, re.IGNORECASE
+    ) and not _EXPLICIT_ENTITY_RE.search(text):
         return False
     return bool(_STRONG_SQL_LOOKUP_RE.search(text))
 
@@ -802,7 +804,10 @@ def _extract_mixed_rag_query(user_message: str) -> str | None:
         user_message,
         re.IGNORECASE,
     )
-    if (_FIELD_RULES_RE.search(user_message) or _extract_venue_in_rules_query(user_message)) and not _general_policy_override:
+    if (
+        _FIELD_RULES_RE.search(user_message)
+        or _extract_venue_in_rules_query(user_message)
+    ) and not _general_policy_override:
         return None
     # Do not trigger Mixed RAG on pure SQL availability checks ("có bị trùng lịch nào vào ngày ...")
     if _PURE_AVAILABILITY_RE.search(user_message) and not _general_policy_override:
@@ -1186,8 +1191,7 @@ def _narrow_exact_venue_rows(raw_result: str, args: dict[str, Any]) -> str:
     name_matches = [
         row
         for row in rows
-        if isinstance(row, dict)
-        and clean_kw in str(row.get("TenSan") or "").casefold()
+        if isinstance(row, dict) and clean_kw in str(row.get("TenSan") or "").casefold()
     ]
     if len(name_matches) == 1:
         payload["data"] = name_matches
@@ -1274,9 +1278,7 @@ def _sanitize_sql_tool_args(
                 re.IGNORECASE,
             )
             explicit_v_name = (
-                m_explicit_v_in_dist.group(1).strip()
-                if m_explicit_v_in_dist
-                else None
+                m_explicit_v_in_dist.group(1).strip() if m_explicit_v_in_dist else None
             )
             if explicit_v_name and any(
                 d.casefold() == explicit_v_name.casefold() for d in _KNOWN_DISTRICTS
@@ -1447,7 +1449,9 @@ def _check_cross_owner_denial(
             r"đối soát\s+doanh thu|chu kỳ\s+đối soát", user_message, re.IGNORECASE
         ):
             return "Bạn không có quyền xem doanh thu của sân hoặc thông tin nội bộ của chủ sân."
-        if not is_pw_guide and re.search(r"mật khẩu|password", user_message, re.IGNORECASE):
+        if not is_pw_guide and re.search(
+            r"mật khẩu|password", user_message, re.IGNORECASE
+        ):
             return "Bạn không có quyền truy cập mật khẩu hoặc thông tin bảo mật tài khoản hệ thống."
     if not isinstance(auth_context, dict):
         return None
@@ -1985,7 +1989,9 @@ def _run_chatbot_with_tracer(
         and should_isolate_topic(user_message, is_self_contained=is_self_contained)
     )
     full_session_history = (
-        [*overflow_history, *recent_history] if overflow_history else list(recent_history)
+        [*overflow_history, *recent_history]
+        if overflow_history
+        else list(recent_history)
     )
 
     if isolate_topic:
@@ -2389,14 +2395,19 @@ def _run_chatbot_with_tracer(
                         venue_names = [
                             str(r[name_idx]).strip()
                             for r in rows
-                            if isinstance(r, list) and len(r) > name_idx and str(r[name_idx]).strip()
+                            if isinstance(r, list)
+                            and len(r) > name_idx
+                            and str(r[name_idx]).strip()
                         ]
                         mentioned = sum(
-                            1 for vn in venue_names if vn.casefold() in raw_answer.casefold()
+                            1
+                            for vn in venue_names
+                            if vn.casefold() in raw_answer.casefold()
                         )
                         if len(venue_names) >= 2 and mentioned < 2:
                             compact_list = "\n".join(
-                                f"{i}. {vn}" for i, vn in enumerate(venue_names, start=1)
+                                f"{i}. {vn}"
+                                for i, vn in enumerate(venue_names, start=1)
                             )
                             raw_answer = f"{raw_answer}\n{compact_list}"
                         break
