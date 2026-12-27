@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from ..config import (
     E5_ONNX_FILE,
     E5_ONNX_MODEL_ID,
     EMBED_BATCH_SIZE,
+    EMBED_QUERY_CACHE_SIZE,
     EMBEDDING_DIM,
     MODEL_ID,
     ONNX_CACHE_DIR,
@@ -100,6 +102,12 @@ class E5Embedder:
         if self.dimension != EMBEDDING_DIM:
             raise EmbeddingError(f"Expected {EMBEDDING_DIM}-dim, got {self.dimension}")
         self._tokenizer = getattr(getattr(self._backend, "model", None), "tokenizer", None)
+        cache_size = max(0, int(EMBED_QUERY_CACHE_SIZE))
+        self._embed_query_cached = (
+            lru_cache(maxsize=cache_size)(self._compute_query_embedding)
+            if cache_size > 0
+            else self._compute_query_embedding
+        )
         self.embed_model = E5LlamaEmbedding(self)
         logger.info(
             "ONNX E5 ready (dim=%d, cpu) in %.2fs",
@@ -121,8 +129,18 @@ class E5Embedder:
             for vec in self._backend.embed(prefixed, batch_size=EMBED_BATCH_SIZE)
         ]
 
+    def _compute_query_embedding(self, query: str) -> tuple[float, ...]:
+        return tuple(
+            next(self._backend.embed([f"{QUERY_PREFIX}{query}"], batch_size=1)).tolist()
+        )
+
     def embed_query(self, query: str) -> list[float]:
-        return next(self._backend.embed([f"{QUERY_PREFIX}{query}"], batch_size=1)).tolist()
+        return list(self._embed_query_cached(query))
+
+    def clear_query_cache(self) -> None:
+        clear_fn = getattr(self._embed_query_cached, "cache_clear", None)
+        if callable(clear_fn):
+            clear_fn()
 
 
 _embedder: E5Embedder | None = None

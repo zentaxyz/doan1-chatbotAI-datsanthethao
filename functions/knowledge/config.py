@@ -48,7 +48,6 @@ QUERY_PREFIX = "query: "
 
 CHUNK_MAX_CHARS = 900
 EMBED_BATCH_SIZE = 32
-RERANK_BATCH_SIZE = 4
 UPSERT_BATCH_SIZE = 500
 DELETE_BATCH_SIZE = 1000
 MANIFEST_PAGE_SIZE = 5000
@@ -63,13 +62,26 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(min_value, int(raw.strip()))
+    except ValueError:
+        return default
+
+
 DEFAULT_MIN_SCORE = 0.80
 DEFAULT_RELATIVE_MARGIN = 0.045
 RAG_MIN_RERANK_SCORE = _env_float("RAG_MIN_RERANK_SCORE", 0.4)
 RAG_MAX_TOP_K = 3
 DEFAULT_RERANK_MIN_SCORE = RAG_MIN_RERANK_SCORE
 AUDIENCE_FALLBACK_SCORE = 0.50
-RERANK_CANDIDATE_CAP = 20
+RERANK_CANDIDATE_CAP = _env_int("RERANK_CANDIDATE_CAP", 16, min_value=4)
+RERANK_BATCH_SIZE = _env_int("RERANK_BATCH_SIZE", 4, min_value=1)
+RERANK_ONNX_THREADS = _env_int("RERANK_ONNX_THREADS", 4, min_value=1)
+EMBED_QUERY_CACHE_SIZE = _env_int("EMBED_QUERY_CACHE_SIZE", 128, min_value=0)
 MAX_SECTION_CHARS = 3500
 MAX_CONTEXT_CHARS = 9000
 

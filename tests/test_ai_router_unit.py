@@ -791,6 +791,8 @@ def test_server_stat_v2_hallucination_and_routing_fixes():
         assert ai_model._should_fallback_to_rag(bye, long_history) is False
 
     # _trim_history compacts long assistant turns without touching OLLAMA_NUM_CTX
+    num_ctx_before = ai_model.OLLAMA_NUM_CTX
     trimmed = ai_model._trim_history(long_history)
     assert len(trimmed[1]["content"]) <= ai_model._MAX_HISTORY_ASSISTANT_CHARS + 1
-    assert ai_model.OLLAMA_NUM_CTX == 8192
+    assert ai_model.OLLAMA_NUM_CTX == num_ctx_before
+    assert ai_model.OLLAMA_NUM_CTX >= 4096

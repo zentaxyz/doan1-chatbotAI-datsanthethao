@@ -29,6 +29,12 @@ from tools.tool_executor import (
     SOURCES_DELIMITER,
     execute_tool,
 )
+from utils.context_memory import (
+    extract_working_memory,
+    format_working_memory_prompt,
+    select_relevant_history,
+    should_isolate_topic,
+)
 from utils.telemetry import RequestTracer, bind_tracer, get_current_tracer
 
 logger = logging.getLogger(__name__)
@@ -45,7 +51,7 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
 
 
 MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct").strip() or "qwen3:4b-instruct"
-OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192, min_value=1024)
+OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 5120, min_value=1024)
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "60m").strip() or "60m"
 OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 440, min_value=64)
 OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 540, min_value=128)
@@ -814,39 +820,24 @@ def _extract_mixed_rag_query(user_message: str) -> str | None:
     )
     if m_clause and _MIXED_RAG_POLICY_RE.search(m_clause.group(1)):
         target = m_clause.group(1).strip()
-    # Canonical policy phrasing so short noisy Mixed clauses clear the 0.4 rerank threshold
+    # Keep borderline canonical phrasing rules so multi-clause queries reliably clear the 0.4 rerank threshold
     if re.search(r"quá giờ|đánh thêm quá giờ", target, re.IGNORECASE):
         return "quy định sử dụng sân quá thời gian đã đặt và tính phí quá giờ"
-    if re.search(r"bảo trì", target, re.IGNORECASE) and re.search(
-        r"vé tháng|định kỳ|quyền lợi|hoàn tiền|đổi lịch|bảo lưu", target, re.IGNORECASE
-    ):
-        return "quyền lợi khách hàng khi sân đóng cửa bảo trì trong thời gian đã đăng ký gói định kỳ hoặc hoàn tiền đổi lịch"
     if re.search(
-        r"mưa\s+(?:ngập|lớn|to)|thời tiết\s+xấu|giông bão", target, re.IGNORECASE
+        r"mưa\s+(?:ngập|lớn|to)|thời tiết\s+xấu|giông bão|sấm sét",
+        target,
+        re.IGNORECASE,
     ):
-        return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn thời tiết xấu không thể sử dụng sân"
-    if re.search(r"chờ xác nhận", target, re.IGNORECASE) and re.search(
-        r"trừ|chuyển khoản|cọc|giữ chỗ", target, re.IGNORECASE
-    ):
-        return "đã chuyển khoản đặt cọc nhưng web vẫn báo chờ xác nhận thì đã giữ chỗ thành công chưa"
+        return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn giông bão thời tiết xấu không thể sử dụng sân"
     if re.search(
         r"trùng lịch", target, re.IGNORECASE
     ) and not _PURE_AVAILABILITY_RE.search(target):
         return "quyền lợi khách hàng khi bị trùng lịch đặt sân hoặc sân không thể cung cấp dịch vụ"
-    if re.search(r"hủy\s+(?:đơn\s+)?sát giờ", target, re.IGNORECASE):
-        return (
-            "quy định xử lý vi phạm và chế tài khi chủ sân tự ý hủy đơn đặt sân sát giờ "
-            "để ưu tiên khách hàng khác hoặc nhận khách ngoài"
-        )
     if re.search(r"mất tài sản|tài sản cá nhân", target, re.IGNORECASE):
         return (
             "vai trò nền tảng trung gian ALObooking.com và giới hạn trách nhiệm bồi thường "
             "khi xảy ra sự cố mất tài sản tại sân"
         )
-    if re.search(r"đến muộn|trễ", target, re.IGNORECASE) and re.search(
-        r"báo trước|nhường|giải phóng|hủy|phút", target, re.IGNORECASE
-    ):
-        return "quy định đến muộn quá 15 phút không thông báo trước sân có bị hủy hoặc nhường cho đội khác không"
     return target
 
 
@@ -1033,6 +1024,35 @@ def _infer_sql_fallback(
         if _PROMO_RE.search(user_message):
             nv_args["include_events"] = True
         return "search_fields", nv_args
+    # Prevent long-history SQL drift to 'direct' when user asks for courts by district or sport catalog
+    matched_districts = [
+        d for d in _KNOWN_DISTRICTS if d.casefold() in user_message.casefold()
+    ]
+    m_sport_fb = _SPORT_TYPE_RE.search(user_message)
+    if matched_districts and (
+        m_sport_fb or re.search(r"\bsân\b", user_message, re.IGNORECASE)
+    ):
+        dist_args: dict[str, Any] = {
+            "mode": "fields",
+            "keyword": "|".join(matched_districts[:2]),
+            "status": "Đang mở",
+        }
+        if m_sport_fb:
+            dist_args["field_type"] = m_sport_fb.group(1).lower()
+        return "search_fields", dist_args
+    if m_sport_fb and re.search(
+        r"(?:xem|tìm|danh sách|các sân|giá|lịch trống)",
+        user_message,
+        re.IGNORECASE,
+    ):
+        return (
+            "search_fields",
+            {
+                "mode": "fields",
+                "field_type": m_sport_fb.group(1).lower(),
+                "status": "Đang mở",
+            },
+        )
     return None
 
 
@@ -1220,18 +1240,25 @@ def _sanitize_sql_tool_args(
     if name == "search_fields":
         mode = str(cleaned.get("mode") or "fields").strip().lower()
         kw = str(cleaned.get("keyword") or "").strip()
-        # Remap 'passes' -> 'events' when user asks about discounts/promos without mentioning monthly passes
+        # Remap 'fields'/'passes' -> 'events' when user asks specifically about discounts/promos/events
         if (
-            mode == "passes"
+            mode in {"fields", "passes"}
             and _PROMO_RE.search(user_message)
             and not re.search(
-                r"vé tháng|gói vé|gói định kỳ", user_message, re.IGNORECASE
+                r"vé tháng|gói vé|gói định kỳ|địa chỉ|số điện thoại|giờ mở cửa|khung giờ hoạt động|nội quy",
+                user_message,
+                re.IGNORECASE,
             )
         ):
             mode = "events"
             cleaned["mode"] = "events"
-            cleaned.pop("keyword", None)
-            kw = ""
+            named_ev_v = _extract_named_venue_any(user_message)
+            if named_ev_v:
+                cleaned["keyword"] = named_ev_v
+                kw = named_ev_v
+            else:
+                cleaned.pop("keyword", None)
+                kw = ""
             m_sp_ev = _SPORT_TYPE_RE.search(user_message)
             if m_sp_ev:
                 cleaned["field_type"] = m_sp_ev.group(1).lower()
@@ -1239,6 +1266,7 @@ def _sanitize_sql_tool_args(
             if event_dates_ev:
                 cleaned.update(event_dates_ev)
         if mode == "fields":
+            all_field_venues = _extract_all_named_venues(user_message)
             m_explicit_v_in_dist = re.search(
                 r"(?:sân\s+(?:bóng đá|bóng rổ|bóng|cầu lông|tennis|pickleball|golf|bơi)\s+)"
                 r"([A-ZÀ-Ỹa-zà-ỹ0-9][^,?.!]{1,40}?)\s+(?:ở|tại)\s+(?:quận|huyện|khu vực)",
@@ -1258,7 +1286,10 @@ def _sanitize_sql_tool_args(
             matched_districts = [
                 d for d in _KNOWN_DISTRICTS if d.casefold() in user_message.casefold()
             ]
-            if explicit_v_name:
+            if len(all_field_venues) >= 2:
+                cleaned["keyword"] = "|".join(all_field_venues[:3])
+                cleaned.pop("field_type", None)
+            elif explicit_v_name:
                 cleaned["keyword"] = explicit_v_name
             elif 1 <= len(matched_districts) <= 2:
                 expected_kw = "|".join(matched_districts)
@@ -1317,6 +1348,10 @@ def _sanitize_sql_tool_args(
             ):
                 cleaned["sort_by"] = "price_asc"
         elif mode == "events":
+            if not cleaned.get("keyword"):
+                named_ev = _extract_named_venue_any(user_message)
+                if named_ev:
+                    cleaned["keyword"] = named_ev
             if not cleaned.get("field_type"):
                 m_sp = _SPORT_TYPE_RE.search(user_message)
                 if m_sp:
@@ -1727,18 +1762,12 @@ def _rewrite_followup_query(
         r"trùng lịch", user_message, re.IGNORECASE
     ) and not _PURE_AVAILABILITY_RE.search(user_message):
         return "quyền lợi khách hàng khi bị trùng lịch đặt sân hoặc sân không thể cung cấp dịch vụ"
-    if re.search(r"đến muộn|trễ", user_message, re.IGNORECASE) and re.search(
-        r"báo trước|nhường|giải phóng|hủy|phút", user_message, re.IGNORECASE
-    ):
-        return "quy định đến muộn quá 15 phút không thông báo trước sân có bị hủy hoặc nhường cho đội khác không"
     if re.search(
-        r"mưa\s+(?:ngập|lớn|to)|thời tiết\s+xấu|giông bão", user_message, re.IGNORECASE
+        r"mưa\s+(?:ngập|lớn|to)|thời tiết\s+xấu|giông bão|sấm sét",
+        user_message,
+        re.IGNORECASE,
     ):
-        return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn thời tiết xấu không thể sử dụng sân"
-    if re.search(r"chờ xác nhận", user_message, re.IGNORECASE) and re.search(
-        r"trừ|chuyển khoản|cọc|giữ chỗ", user_message, re.IGNORECASE
-    ):
-        return "đã chuyển khoản đặt cọc nhưng web vẫn báo chờ xác nhận thì đã giữ chỗ thành công chưa"
+        return "chính sách bảo lưu đổi lịch hoặc hoàn tiền khi trời mưa lớn giông bão thời tiết xấu không thể sử dụng sân"
     if not _is_followup_message(user_message, recent_history):
         return user_message
 
@@ -1949,22 +1978,61 @@ def _run_chatbot_with_tracer(
         OLLAMA_NUM_PREDICT_HYBRID if route_hint == "hybrid" else OLLAMA_NUM_PREDICT
     )
 
-    session_summary = (
-        _summarize_overflow_history(overflow_history) if overflow_history else None
+    is_summary_request = bool(re.search(r"\btóm tắt\b", user_message, re.IGNORECASE))
+    isolate_topic = (
+        bool(recent_history)
+        and not is_summary_request
+        and should_isolate_topic(user_message, is_self_contained=is_self_contained)
     )
-    final_system_prompt = (
-        f"{active_system_prompt}\n\n"
-        f"Tóm tắt ngữ cảnh các lượt hội thoại trước (tham khảo để nhớ dữ kiện cũ):\n{session_summary}"
-        if session_summary
-        else active_system_prompt
+    full_session_history = (
+        [*overflow_history, *recent_history] if overflow_history else list(recent_history)
     )
+
+    if isolate_topic:
+        # Layer #1 (Topic-Shift Isolation): standalone new-topic turns run with clean context
+        # so unrelated prior turns never pollute tool selection or reasoning.
+        session_summary = None
+        working_memory_block = ""
+        effective_history = []
+    else:
+        session_summary = (
+            _summarize_overflow_history(overflow_history) if overflow_history else None
+        )
+        # Layer #2 (Structured Working Memory): deterministic entity state from full session
+        working_memory_block = format_working_memory_prompt(
+            extract_working_memory(full_session_history)
+        )
+        # Layer #3 (E5 Relevant History Retrieval): for long non-summary follow-ups (>4 turns),
+        # keep latest 2 turns + top-2 E5-relevant older turns instead of noisy raw window.
+        if not is_summary_request and len(full_session_history) > 8:
+            effective_history = _trim_history(
+                select_relevant_history(
+                    user_message,
+                    full_session_history,
+                    recent_history,
+                    recent_keep=2,
+                    top_k_older=2,
+                    min_sim=0.72,
+                )
+            )
+        else:
+            effective_history = list(recent_history)
+
+    final_system_prompt = active_system_prompt
+    if working_memory_block:
+        final_system_prompt = f"{final_system_prompt}\n\n{working_memory_block}"
     if session_summary:
+        final_system_prompt = (
+            f"{final_system_prompt}\n\n"
+            f"Tóm tắt ngữ cảnh các lượt hội thoại trước (tham khảo để nhớ dữ kiện cũ):\n{session_summary}"
+        )
+    if session_summary or working_memory_block:
         active_system_text = (
             f"{final_system_prompt}\n{json.dumps(active_tools, ensure_ascii=False)}"
             if active_tools
             else final_system_prompt
         )
-    if re.search(r"\btóm tắt\b", user_message, re.IGNORECASE):
+    if is_summary_request:
         active_num_predict = max(active_num_predict, 520)
         final_system_prompt += (
             "\n\nKhi tóm tắt: "
@@ -1972,7 +2040,6 @@ def _run_chatbot_with_tracer(
             "(2) Nếu có ngân sách nhóm, ghi luôn nhận xét phù hợp/không phù hợp ngân sách ngay dưới mục của từng sân trong phần 1 (ví dụ: 'Phù hợp ngân sách 250.000 đồng/giờ' dưới sân phù hợp). "
             "(3) Kết thúc gọn gàng ngay sau mục đánh số cuối cùng (phần 5); TUYỆT ĐỐI KHÔNG viết thêm dòng kết luận, dòng dấu tích ✅ hay cảnh báo ⚠️ nào ở bên dưới."
         )
-    effective_history = list(recent_history)
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": final_system_prompt},
@@ -1992,9 +2059,9 @@ def _run_chatbot_with_tracer(
     stream_cb = _STREAM_CALLBACK_CTX.get()
 
     # #2 Parallel Hybrid Pre-route:
-    # For self-contained compound queries with an explicit venue + general policy intent,
-    # execute SQL + RAG concurrently in Python and skip Step 1 LLM tool-selection + bad retries.
-    if route_hint == "hybrid" and is_self_contained:
+    # For compound queries with an explicit venue named in the current turn + general policy intent,
+    # execute SQL + RAG concurrently in Python (even if 'sân này' also appears later in the same turn).
+    if route_hint == "hybrid":
         pre_venue = _extract_named_venue_any(user_message)
         pre_rag_q = _extract_mixed_rag_query(user_message)
         if pre_venue and pre_rag_q:
@@ -2124,7 +2191,7 @@ def _run_chatbot_with_tracer(
             "model": MODEL,
             "messages": effective_messages,
             "options": {
-                "temperature": 0.2 if used_tool else 0.0,
+                "temperature": 0.0,
                 "num_ctx": OLLAMA_NUM_CTX,
                 "num_predict": step_num_predict,
             },
@@ -2227,6 +2294,9 @@ def _run_chatbot_with_tracer(
             )
             if sql_fb is not None:
                 fb_name, fb_args = sql_fb
+                fb_args = _sanitize_sql_tool_args(
+                    fb_name, fb_args, user_message, recent_history
+                )
                 print(f"[Step {step + 1}] Fallback Tool Call -> {fb_name}({fb_args})")
                 raw_result = execute_tool(fb_name, fb_args, auth_context=auth_context)
                 if fb_name == "search_fields" and isinstance(fb_args, dict):

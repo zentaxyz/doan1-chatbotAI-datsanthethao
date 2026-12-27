@@ -1,0 +1,250 @@
+{
+  "version": "1.0",
+  "description": "Bộ 30 câu hỏi FAQ cốt lõi đã kiểm duyệt (gồm 6 hướng dẫn kèm ảnh) dùng để pre-warm Redis L1 + L2 Cache cho SportAI (ALObooking.com).",
+  "default_ttl_seconds": 604800,
+  "faqs": [
+    {
+      "id": "FAQ01",
+      "category": "Hướng dẫn kèm ảnh",
+      "audience": "chung",
+      "query": "Bạn có thể hướng dẫn tôi sử dụng các chức năng đang có trên web?",
+      "answer": "Dưới đây là 7 chức năng chính trên giao diện web SportAI (ALObooking.com):\n1. **Thu gọn / Mở rộng Sidebar.**\n2. **Tạo cuộc trò chuyện mới** (Bắt đầu phiên chat mới, làm mới ngữ cảnh).\n3. **Khám phá các loại sân** (Xem đặc điểm, bảng giá từng loại sân).\n4. **Đăng ký & Đăng nhập** (Tài khoản Khách / Chủ sân / Admin).\n5. **Gợi ý câu hỏi nhanh** (Bấm để hỏi nhanh giá, lịch trống, cọc, dịch vụ).\n6. **Trợ lý ảo tư vấn trực tiếp** (Xem phản hồi, giải đáp từ SportAI).\n7. **Nhập câu hỏi & Gửi** (Gõ câu hỏi tự nhiên + nhấn Enter hoặc Gửi).\n\n![Hướng dẫn sử dụng các chức năng web](/static/guides/7aac346eda085430_p01_i01.jpg)",
+      "sources": ["- Hướng dẫn Sport-AI.pdf (trang 1)"]
+    },
+    {
+      "id": "FAQ02",
+      "category": "Hướng dẫn kèm ảnh",
+      "audience": "khach_hang",
+      "query": "Mình là khách đặt sân mới, làm sao để tạo tài khoản?",
+      "answer": "Để đăng ký tài khoản khách đặt sân mới trên SportAI, bạn làm theo các bước sau:\n1. Chọn tab **Khách đặt sân**.\n2. Nhập đầy đủ **Họ và tên**, **Số điện thoại** (VN +84), **Email** và **Mật khẩu**.\n3. Chọn **Giới tính**, nhập **Ngày sinh** (`dd/mm/yyyy`) và **Địa chỉ**.\n4. Nhấn nút **TẠO TÀI KHOẢN** để hoàn tất đăng ký (nếu đã có tài khoản, bấm **Đăng nhập**).\n\n![Hướng dẫn đăng ký tài khoản khách hàng](/static/guides/7aac346eda085430_p01_i02.jpg)",
+      "sources": ["- Hướng dẫn Sport-AI.pdf (trang 1)"]
+    },
+    {
+      "id": "FAQ03",
+      "category": "Hướng dẫn kèm ảnh",
+      "audience": "chu_san",
+      "query": "Tạo tài khoản chủ sân có cần nhập mã số thuế (MST) không và bấm nút nào?",
+      "answer": "Có, khi tạo tài khoản chủ sân bạn **cần nhập Mã số thuế (MST)** của doanh nghiệp hoặc cá nhân. Các bước thực hiện:\n1. Chọn tab **Chủ sân**.\n2. Nhập **Tên chủ sân**, **Số điện thoại**, **Email**, **Mã số thuế (MST)** và **Mật khẩu** (tối thiểu 6 ký tự).\n3. Nhấn nút **TẠO TÀI KHOẢN** để hoàn tất.\n\n![Hướng dẫn đăng ký tài khoản chủ sân](/static/guides/7aac346eda085430_p02_i01.jpg)",
+      "sources": ["- Hướng dẫn Sport-AI.pdf (trang 2)"]
+    },
+    {
+      "id": "FAQ04",
+      "category": "Hướng dẫn kèm ảnh",
+      "audience": "khach_hang",
+      "query": "Mình có tài khoản khách hàng rồi thì đăng nhập bằng số điện thoại hay email?",
+      "answer": "Bạn có thể đăng nhập bằng **cả Số điện thoại hoặc Email**:\n1. Chọn tab **Khách đặt sân**.\n2. Chọn phương thức **Số điện thoại** hoặc **Email**.\n3. Nhập thông tin tài khoản và **Mật khẩu**, sau đó nhấn **ĐĂNG NHẬP**.\n\n![Hướng dẫn đăng nhập tài khoản khách hàng](/static/guides/7aac346eda085430_p02_i02.jpg)",
+      "sources": ["- Hướng dẫn Sport-AI.pdf (trang 2)"]
+    },
+    {
+      "id": "FAQ05",
+      "category": "Hướng dẫn kèm ảnh",
+      "audience": "chu_san",
+      "query": "Chủ sân làm thế nào để đăng nhập vào trang quản lý sân?",
+      "answer": "Để đăng nhập vào trang quản lý sân, chủ sân thực hiện:\n1. Chọn tab **Chủ sân**.\n2. Chọn phương thức đăng nhập bằng **Số điện thoại** hoặc **Email**.\n3. Nhập thông tin tài khoản và **Mật khẩu**, sau đó nhấn nút **ĐĂNG NHẬP**.\n\n![Hướng dẫn đăng nhập tài khoản chủ sân](/static/guides/7aac346eda085430_p03_i01.jpg)",
+      "sources": ["- Hướng dẫn Sport-AI.pdf (trang 3)"]
+    },
+    {
+      "id": "FAQ06",
+      "category": "Hướng dẫn kèm ảnh",
+      "audience": "chung",
+      "query": "Mình quên mật khẩu đăng nhập rồi thì lấy lại như thế nào?",
+      "answer": "Để khôi phục mật khẩu khi bị quên:\n1. Bấm vào **Quên mật khẩu** ở màn hình đăng nhập.\n2. Chọn đúng đối tượng tài khoản (**Khách đặt sân** hoặc **Chủ sân**).\n3. Nhập **Email** đã đăng ký tài khoản.\n4. Nhấn nút **GỬI YÊU CẦU KHÔI PHỤC** để nhận liên kết đặt lại mật khẩu qua Email.\n\n![Hướng dẫn khôi phục mật khẩu](/static/guides/7aac346eda085430_p03_i02.jpg)",
+      "sources": ["- Hướng dẫn Sport-AI.pdf (trang 3)"]
+    },
+
+    {
+      "id": "FAQ07",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Hotline và email hỗ trợ chính thức của ALObooking.com là gì?",
+      "answer": "Thông tin liên hệ hỗ trợ chính thức của ALObooking.com:\n- **Hotline:** `0356014638`\n- **Email:** `mitson1102@gmail.com`",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 1)", "- ĐIỀU KHOẢN SỬ DỤNG WEBSITE.pdf (trang 1)"]
+    },
+    {
+      "id": "FAQ08",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Đơn vị vận hành website ALObooking.com là ai và website có trực tiếp sở hữu các sân thể thao không?",
+      "answer": "- **Đơn vị vận hành:** **Anh Em Entertainment**.\n- **Vai trò:** ALObooking.com chỉ là **nền tảng trung gian trực tuyến** kết nối khách hàng và chủ sân; website **không trực tiếp sở hữu, quản lý hay vận hành** các sân thể thao (trừ khi có thỏa thuận riêng được công bố rõ ràng).",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG WEBSITE.pdf (trang 1)", "- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 1)"]
+    },
+    {
+      "id": "FAQ09",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Website ALObooking.com cung cấp những dịch vụ và tiện ích gì?",
+      "answer": "ALObooking.com cung cấp các tiện ích trực tuyến hỗ trợ đặt sân thể thao gồm:\n- Tìm kiếm sân thể thao theo khu vực, loại sân và xem thông tin, hình ảnh sân.\n- Tham khảo giá thuê, kiểm tra lịch trống, gửi yêu cầu đặt sân và quản lý đơn đặt sân.\n- Tra cứu vé tháng, sự kiện ưu đãi, đánh giá dịch vụ và nhận tư vấn từ trợ lý ảo SportAI.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG WEBSITE.pdf (trang 1)"]
+    },
+    {
+      "id": "FAQ10",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Sử dụng website ALObooking.com có mất phí không?",
+      "answer": "Việc truy cập tìm kiếm và tham khảo thông tin sân trên ALObooking.com là miễn phí. Một số chức năng hoặc dịch vụ bổ sung có thể áp dụng mức phí theo thông báo công bố rõ ràng trước khi người dùng sử dụng; còn giá thuê sân và phụ phí thuê sân do chủ sân công bố hoặc thỏa thuận trực tiếp.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG WEBSITE.pdf (trang 4)"]
+    },
+    {
+      "id": "FAQ11",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Nếu xảy ra mất mát tài sản cá nhân tại sân thì ALObooking.com có đứng ra bồi thường không?",
+      "answer": "**Không.** ALObooking.com là nền tảng trung gian kết nối, không trực tiếp quản lý hay vận hành cơ sở sân nên không chịu trách nhiệm trực tiếp bồi thường mất mát tài sản cá nhân tại sân. Khách hàng cần tự bảo quản tài sản hoặc liên hệ trực tiếp quản lý sân theo nội quy của từng sân.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG WEBSITE.pdf (trang 1, 5)"]
+    },
+    {
+      "id": "FAQ12",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Những hành vi nào bị nghiêm cấm khi sử dụng website ALObooking.com?",
+      "answer": "Người dùng bị nghiêm cấm thực hiện các hành vi sau trên ALObooking.com:\n- Tạo đơn đặt sân giả, giữ chỗ trái phép, chiếm dụng lịch sân hoặc gây nhầm lẫn.\n- Cung cấp thông tin giả mạo, mạo danh người khác, gian lận thanh toán hoặc thao túng đánh giá.\n- Tấn công hệ thống, truy cập trái phép dữ liệu, xâm phạm quyền sở hữu trí tuệ hoặc phát tán nội dung vi phạm pháp luật.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG WEBSITE.pdf (trang 3-4)"]
+    },
+    {
+      "id": "FAQ13",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Thông tin cá nhân của khách hàng trên ALObooking.com được bảo vệ như thế nào?",
+      "answer": "ALObooking.com cam kết bảo vệ dữ liệu cá nhân theo quy định pháp luật; thông tin chỉ được dùng cho mục đích xác nhận, phục vụ giao dịch và hỗ trợ khách hàng. Nền tảng và chủ sân không được mua bán, trao đổi hoặc cung cấp trái phép thông tin khách hàng cho bên thứ ba, và không bao giờ yêu cầu mật khẩu ngân hàng hay mã OTP.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 9, 15)", "- ĐIỀU KHOẢN DỊCH VỤ DÀNH CHO CHỦ SÂN.pdf (trang 13)"]
+    },
+    {
+      "id": "FAQ14",
+      "category": "Nền tảng & Website",
+      "audience": "chung",
+      "query": "Nếu website ALObooking.com gặp lỗi kỹ thuật hoặc tạm ngừng bảo trì thì xử lý thế nào?",
+      "answer": "Khi hệ thống bảo trì hoặc phát sinh sự cố kỹ thuật ngoài ý muốn, đơn vị vận hành sẽ nỗ lực khắc phục sớm nhất và thông báo tới người dùng. Đối với giao dịch bị lỗi hệ thống hoặc trừ tiền nhưng chưa cập nhật trạng thái, khách hàng gửi chứng từ/mã giao dịch cho bộ phận hỗ trợ (`0356014638` / `mitson1102@gmail.com`) để kiểm tra và xử lý hoặc hoàn tiền hợp lệ.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG WEBSITE.pdf (trang 5)", "- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 9, 11)"]
+    },
+
+    {
+      "id": "FAQ15",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "ALObooking.com hỗ trợ những phương thức thanh toán nào?",
+      "answer": "Nền tảng hỗ trợ các phương thức thanh toán sau (tùy từng sân):\n- Chuyển khoản ngân hàng.\n- Thanh toán qua mã QR.\n- Ví điện tử hoặc cổng thanh toán tích hợp.\n- Thanh toán trực tiếp tại sân (nếu được sân hỗ trợ).\n- Các phương thức hợp pháp khác được công bố trên hệ thống.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 9)"]
+    },
+    {
+      "id": "FAQ16",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Chính sách đặt cọc khi đặt sân trên ALObooking.com được quy định thế nào?",
+      "answer": "- Tùy từng sân và loại giao dịch, khách hàng có thể thanh toán toàn bộ hoặc thanh toán trước một khoản **tiền đặt cọc**.\n- Tỷ lệ cọc, số tiền còn lại, thời hạn và phương thức thanh toán luôn được hiển thị rõ trước khi bạn xác nhận đơn.\n- Tiền đặt cọc được **khấu trừ trực tiếp vào tổng giá trị thuê sân**.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 9-10)"]
+    },
+    {
+      "id": "FAQ17",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Đã chuyển khoản đặt cọc nhưng đơn vẫn báo chờ xác nhận thì đã giữ chỗ thành công chưa?",
+      "answer": "**Chưa mặc nhiên thành công.** Đơn đặt sân chỉ được coi là thành công khi hệ thống ghi nhận trạng thái **xác nhận chính thức** và thông báo cho khách hàng. Nếu bạn đã bị trừ tiền nhưng đơn chưa cập nhật, hãy lưu chứng từ/mã giao dịch và liên hệ bộ phận hỗ trợ (`0356014638` / `mitson1102@gmail.com`) để kiểm tra ngay.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 2, 6, 9)"]
+    },
+    {
+      "id": "FAQ18",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Chính sách hủy và đổi lịch đặt sân trên ALObooking.com như thế nào?",
+      "answer": "- Khách hàng có quyền yêu cầu hủy hoặc đổi lịch qua nền tảng hoặc bộ phận hỗ trợ, tuân thủ điều kiện đã hiển thị rõ trước khi xác nhận từng đơn.\n- Chính sách hủy/đổi lịch nêu rõ thời hạn được phép hủy, phí hủy (nếu có), điều kiện hoàn cọc hoặc bảo lưu buổi.\n- Khi đổi lịch: nếu khung giờ mới giá cao hơn thì bù chênh lệch; nếu giá thấp hơn thì xử lý theo chính sách hoàn tiền/thỏa thuận. Đổi lịch chỉ có hiệu lực khi được **xác nhận chính thức**.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 10-11)"]
+    },
+    {
+      "id": "FAQ19",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Thời gian xử lý hoàn tiền dự kiến trên ALObooking.com là bao lâu?",
+      "answer": "Thời gian xử lý hoàn tiền dự kiến là **từ 3 đến 7 ngày làm việc** kể từ khi yêu cầu hoàn tiền được xác nhận hợp lệ (thời gian thực tế có thể phụ thuộc vào ngân hàng, ví điện tử hoặc đơn vị trung gian thanh toán). Nếu kéo dài hơn dự kiến, đơn vị vận hành sẽ thông báo lý do và hỗ trợ kiểm tra giao dịch.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 11-12)"]
+    },
+    {
+      "id": "FAQ20",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Đến muộn quá 15 phút mà không báo trước thì sân có bị hủy hoặc nhường cho đội khác không?",
+      "answer": "**Có thể.** Nếu khách hàng đến muộn **quá 15 phút** mà không thông báo và không được chấp thuận giữ sân, sân có thể bị giải phóng để nhường cho người sử dụng khác theo chính sách đã công bố. Ngoài ra, việc đến muộn không mặc nhiên được kéo dài thời gian chơi.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 12-13)"]
+    },
+    {
+      "id": "FAQ21",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Đang chơi muốn đánh thêm quá giờ đã đặt thì có được không và tính phí thế nào?",
+      "answer": "Khách hàng **chỉ được tiếp tục sử dụng sân quá giờ** nếu được **Chủ sân chấp thuận** và lịch sân còn khả năng phục vụ. Khi được chấp thuận, khách hàng phải thanh toán **khoản phí phát sinh** theo mức giá đã thông báo hoặc thỏa thuận trước; không được tự ý kéo dài làm ảnh hưởng lịch đặt kế tiếp.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 12-13)"]
+    },
+    {
+      "id": "FAQ22",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Trời mưa lớn sấm sét trước giờ chơi thì có được đổi lịch hoặc hoàn tiền không? Có phải cứ mưa là hoàn tiền không?",
+      "answer": "- **Khi mưa lớn, giông bão, sấm sét, ngập úng hoặc trơn trượt nguy hiểm** xảy ra trong khoảng **30 đến 60 phút trước giờ bắt đầu** khiến sân thực tế không thể sử dụng an toàn, khách hàng có quyền yêu cầu **chuyển khung giờ, bảo lưu buổi hoặc hủy và hoàn tiền** mà không mất phí hủy.\n- **Không phải mọi trường hợp có mưa đều mặc nhiên được hoàn tiền:** nếu chỉ mưa nhẹ và sân vẫn sử dụng bình thường, an toàn thì áp dụng theo chính sách hủy/đổi lịch thông thường.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 14)"]
+    },
+    {
+      "id": "FAQ23",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Khi gửi khiếu nại lên ALObooking.com thì trong bao lâu hệ thống xác nhận tiếp nhận và phản hồi ban đầu?",
+      "answer": "- **Xác nhận tiếp nhận khiếu nại:** không quá **24 giờ** kể từ khi nhận đủ thông tin hợp lệ.\n- **Thời gian phản hồi ban đầu dự kiến:** từ **1 đến 2 ngày làm việc** (thời gian giải quyết cuối cùng tùy tính chất vụ việc và sự phối hợp các bên).",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 16)"]
+    },
+
+    {
+      "id": "FAQ24",
+      "category": "Chính sách Khách hàng",
+      "audience": "khach_hang",
+      "query": "Nếu đến sân bị trùng lịch hoặc sân bảo trì không cung cấp được dịch vụ thì quyền lợi khách hàng thế nào?",
+      "answer": "Nếu sân bị trùng lịch hoặc đóng cửa bảo trì không thể cung cấp dịch vụ theo đơn đã xác nhận (không phải lỗi của khách), khách hàng có quyền chọn một trong các phương án:\n- **Chuyển sang khung giờ khác** phù hợp;\n- **Chuyển sang sân tương đương** hoặc tốt hơn (nếu đồng ý);\n- **Bảo lưu buổi** (với gói định kỳ) hoặc **hủy đơn và được hoàn lại tiền** cho phần dịch vụ chưa sử dụng.",
+      "sources": ["- ĐIỀU KHOẢN SỬ DỤNG CỦA KHÁCH HÀNG.pdf (trang 7-8, 10-11)"]
+    },
+    {
+      "id": "FAQ25",
+      "category": "Chính sách Chủ sân",
+      "audience": "chu_san",
+      "query": "Khách đặt sân qua web nhưng đến nơi trả tiền mặt trực tiếp cho chủ sân thì có phải trả hoa hồng cho ALObooking không?",
+      "answer": "**Có.** Chủ sân **vẫn có nghĩa vụ ghi nhận giao dịch và thanh toán đầy đủ phí dịch vụ/hoa hồng** cho ALObooking đối với các đơn phát sinh từ hoạt động kết nối của nền tảng, kể cả khi khách thanh toán tiền mặt trực tiếp tại sân (nếu giao dịch thuộc phạm vi tính phí đã thỏa thuận).",
+      "sources": ["- ĐIỀU KHOẢN DỊCH VỤ DÀNH CHO CHỦ SÂN.pdf (trang 9-10)"]
+    },
+    {
+      "id": "FAQ26",
+      "category": "Chính sách Chủ sân",
+      "audience": "chu_san",
+      "query": "Đơn đặt sân cần xác nhận thủ công thì chủ sân phải phản hồi trong tối đa bao nhiêu phút?",
+      "answer": "Đối với đơn đặt sân cần xác nhận thủ công, Chủ sân phải phản hồi trong thời gian **tối đa 30 phút** kể từ khi nhận được yêu cầu và chỉ xác nhận khi có khả năng cung cấp sân đúng thông tin đã công bố.",
+      "sources": ["- ĐIỀU KHOẢN DỊCH VỤ DÀNH CHO CHỦ SÂN.pdf (trang 6)"]
+    },
+    {
+      "id": "FAQ27",
+      "category": "Chính sách Chủ sân",
+      "audience": "chu_san",
+      "query": "Chủ sân tự ý hủy đơn sát giờ để nhận khách ngoài thì bị xử lý như thế nào?",
+      "answer": "Chủ sân **không được tự ý hủy đơn đã xác nhận** chỉ vì có giao dịch khác có lợi hơn hoặc muốn ưu tiên khách ngoài. Trường hợp tự ý hủy trong vòng **30 phút trước giờ bắt đầu** mà không có lý do chính đáng, Chủ sân được xem là vi phạm Điều khoản dịch vụ và phải chịu **chế tài theo thỏa thuận**, bồi hoàn thiệt hại thực tế cho khách hàng (và có thể bị cảnh cáo, hạn chế hiển thị hoặc tạm ngừng/chấm dứt hợp tác).",
+      "sources": ["- ĐIỀU KHOẢN DỊCH VỤ DÀNH CHO CHỦ SÂN.pdf (trang 11-12, 14-15)"]
+    },
+    {
+      "id": "FAQ28",
+      "category": "Chính sách Chủ sân",
+      "audience": "chu_san",
+      "query": "Chu kỳ đối soát và thời hạn thanh toán cho chủ sân trên ALObooking.com như thế nào?",
+      "answer": "- **Chu kỳ đối soát:** thực hiện vào **ngày 15 hàng tháng** (hoặc theo thỏa thuận riêng).\n- **Thời hạn thanh toán:** trong vòng **24 giờ** kể từ khi giao dịch đủ điều kiện đối soát.\n- **Tạm giữ xác minh (nếu có dấu hiệu sai lệch/gian lận):** thời hạn xác minh dự kiến là **7 ngày**.",
+      "sources": ["- ĐIỀU KHOẢN DỊCH VỤ DÀNH CHO CHỦ SÂN.pdf (trang 10)"]
+    },
+    {
+      "id": "FAQ29",
+      "category": "Chính sách Chủ sân",
+      "audience": "chu_san",
+      "query": "Nếu chủ sân muốn khiếu nại số liệu bảng đối soát bị sai thì có thời hạn bao nhiêu ngày?",
+      "answer": "Chủ sân có quyền kiểm tra bảng đối soát, yêu cầu giải thích hoặc khiếu nại đối với các số liệu chưa chính xác trong thời hạn **3 ngày** kể từ ngày nhận bảng đối soát.",
+      "sources": ["- ĐIỀU KHOẢN DỊCH VỤ DÀNH CHO CHỦ SÂN.pdf (trang 10)"]
+    },
+    {
+      "id": "FAQ30",
+      "category": "Chính sách Chủ sân",
+      "audience": "chu_san",
+      "query": "Khi nhận được yêu cầu xác minh khiếu nại của khách hàng từ nền tảng, chủ sân phải phản hồi trong bao lâu?",
+      "answer": "Khi nhận được yêu cầu từ Nền tảng liên quan đến khiếu nại của khách hàng, Chủ sân phải phản hồi trong thời gian **3 ngày** và cung cấp thông tin, hình ảnh, chứng từ hoặc tài liệu liên quan để phục vụ quá trình xác minh.",
+      "sources": ["- ĐIỀU KHOẢN DỊCH VỤ DÀNH CHO CHỦ SÂN.pdf (trang 12)"]
+    }
+  ]
+}
