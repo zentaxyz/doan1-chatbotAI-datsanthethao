@@ -186,6 +186,7 @@ _SYSTEM_PROMPT_RAG = (
     "KHÔNG tự ghi tên file hay mục 'Nguồn:'; KHÔNG nhắc tên tool kỹ thuật. "
     "Văn bản từ OCR có thể lỗi dấu nhẹ, dựa ngữ cảnh để hiểu đúng và chỉ liệt kê ĐÚNG các chức năng/bước có trong kết quả tra cứu (KHÔNG tự bịa ví dụ giá tiền, dịch vụ hay bước ngoài tài liệu; hệ thống tự đính kèm ảnh minh họa). "
     "Nếu câu hỏi ngoài phạm vi đặt sân (viết code, đặt vé máy bay...), từ chối lịch sự và KHÔNG gợi ý hỗ trợ thêm. "
+    "Với câu hỏi đúng/sai hoặc có/không, mở đầu trực tiếp bằng kết luận rõ ràng (Có / Không / Đúng / Không đúng) trước khi giải thích ngắn gọn. "
     'Nếu không có thông tin phù hợp, trả lời đúng câu: "Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống." '
     f"{_CONCISE_STYLE_RULE}"
 )
@@ -220,6 +221,7 @@ _SQL_COMMON_RULES = (
     "Trình bày bằng tiếng Việt tự nhiên hoặc bảng Markdown gọn (KHÔNG xuất raw JSON). "
     "KHÔNG tự truyền tham số phân quyền (`role`, `ma_chu_san`, tọa độ), KHÔNG nhắc tên tool/tham số kỹ thuật. "
     'Nếu JSON có `"ok": false`, báo ngắn gọn đúng `error`. '
+    "Với câu hỏi đúng/sai hoặc có/không, mở đầu trực tiếp bằng kết luận rõ ràng (Có / Không / Đúng / Không đúng) trước khi giải thích ngắn gọn. "
     f"{_CONCISE_STYLE_RULE}"
 )
 
