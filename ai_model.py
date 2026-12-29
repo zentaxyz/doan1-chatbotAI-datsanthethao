@@ -1325,8 +1325,27 @@ def _sanitize_sql_tool_args(
                     r"ngân sách|vừa túi tiền|đủ tiền", user_message, re.IGNORECASE
                 ):
                     cleaned.pop("max_price", None)
-                # Strip unaccented 'san bong ' prefix so vi_unaccent matches 'Sân Bóng Long Biên'
+                # Strip leading location/admin prefixes (e.g. 'ở Hà Nội', 'tại khu vực TP. Hà Nội', 'tai quan Cau Giay')
                 cur_kw = str(cleaned.get("keyword") or "").strip()
+                if cur_kw and "|" not in cur_kw:
+                    stripped_kw = re.sub(
+                        r"^(?:(?:"
+                        r"nằm\s+ở|nằm\s+tại|nam\s+o|nam\s+tai|"
+                        r"ở|tại|tai|trong|ngoài|ngoai|gần|gan|quanh|bên|ben|trên|tren|dưới|duoi|thuộc|thuoc|"
+                        r"khu\s+vực|khu\s+vuc|vùng|vung|địa\s+bàn|dia\s+ban|địa\s+chỉ|dia\s+chi|"
+                        r"thành\s+phố|thanh\s+pho|tp\.?|tỉnh|tinh|"
+                        r"quận|quan|q\.|huyện|huyen|h\.|"
+                        r"thị\s+xã|thi\s+xa|tx\.?|thị\s+trấn|thi\s+tran|tt\.?|"
+                        r"phường|phuong|p\.|xã|xa"
+                        r")\s+)+",
+                        "",
+                        cur_kw,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    if stripped_kw and stripped_kw != cur_kw:
+                        cleaned["keyword"] = stripped_kw
+                        cur_kw = stripped_kw
+                # Strip unaccented 'san bong ' prefix so vi_unaccent matches 'Sân Bóng Long Biên'
                 if (
                     cur_kw
                     and _vietnamese_accent_ratio(cur_kw) < 0.04
