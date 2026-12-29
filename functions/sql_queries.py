@@ -145,11 +145,13 @@ def search_fields(
         kw=kw, ftype=ftype, max_price=max_price, st=st
     )
     where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-    order_sql = (
-        "ORDER BY CASE WHEN GiaTheoGio IS NULL THEN 1 ELSE 0 END, GiaTheoGio ASC, MaSan ASC "
-        if str(sort_by or "").strip().lower() == "price_asc"
-        else "ORDER BY MaSan ASC "
-    )
+    sort_norm = str(sort_by or "").strip().lower()
+    if sort_norm == "price_asc":
+        order_sql = "ORDER BY CASE WHEN GiaTheoGio IS NULL THEN 1 ELSE 0 END, GiaTheoGio ASC, MaSan ASC "
+    elif sort_norm == "price_desc":
+        order_sql = "ORDER BY CASE WHEN GiaTheoGio IS NULL THEN 1 ELSE 0 END, GiaTheoGio DESC, MaSan ASC "
+    else:
+        order_sql = "ORDER BY MaSan ASC "
     sql = (
         "SELECT MaSan, TenSan, TenLoaiSan, Diachi, GioBatDau, GioKetThuc, "
         "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang, "

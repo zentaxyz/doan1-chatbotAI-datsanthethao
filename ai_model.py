@@ -35,6 +35,7 @@ from utils.context_memory import (
     select_relevant_history,
     should_isolate_topic,
 )
+from utils.router import remember_turn_sql_tables, route_query
 from utils.telemetry import RequestTracer, bind_tracer, get_current_tracer
 
 logger = logging.getLogger(__name__)
@@ -172,7 +173,7 @@ _CONCISE_STYLE_RULE = "Trả lời thẳng vào trọng tâm, ngắn gọn, ưu 
 
 _SYSTEM_PROMPT_DIRECT = (
     "Bạn là trợ lý ảo của nền tảng đặt sân thể thao ALObooking.com. "
-    "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân (như viết code, dịch thuật, nấu ăn, giải toán, chứng khoán, đặt vé máy bay/khách sạn...), "
+    "Chào hỏi/cảm ơn ngắn gọn, thân thiện. Nếu câu hỏi ngoài phạm vi đặt sân (như viết code, dịch thuật, nấu ăn, gợi ý quán ăn/nhà hàng/ăn lẩu, giải toán, chứng khoán, đặt vé máy bay/khách sạn...), "
     "CHỈ từ chối lịch sự trong 1-2 câu bằng cụm 'Xin lỗi, yêu cầu này nằm ngoài phạm vi hỗ trợ đặt sân thể thao của ALObooking.com.'; "
     "TUYỆT ĐỐI KHÔNG dùng câu 'Tôi không tìm thấy thông tin liên quan trong tài liệu hệ thống.', KHÔNG nói 'tôi sẽ giúp bạn', KHÔNG gợi ý hướng dẫn thêm. "
     f"{_CONCISE_STYLE_RULE}"
@@ -214,7 +215,7 @@ _SQL_ROLE_GUIDES: dict[str, str] = {
 _SQL_COMMON_RULES = (
     "Quy tắc: Gọi tool trực tiếp không hỏi xin phép; đổi ngày/sân/mã phiếu phải gọi lại tool mới. "
     "Chỉ trả lời theo JSON tool, tuyệt đối KHÔNG tự bịa tên sân, địa chỉ, giá thuê, số liệu, mã sân, ngày tháng hay tự cộng nhẩm tổng. "
-    "Nếu JSON có `total_matching`, nêu ngay ở dòng đầu tiên tổng số sân (`total_matching`) và đúng `cheapest_field` (nếu có) trước khi lập bảng (tối đa 5 dòng). "
+    "Nếu JSON có `total_matching`, nêu ngay ở dòng đầu tiên tổng số sân (`total_matching`) và đúng `cheapest_field` hoặc `most_expensive_field` (nếu có) trước khi lập bảng (tối đa 5 dòng). "
     "Nếu người dùng hỏi tên 1 sân cụ thể mà JSON trả `count: 0`, CHỈ báo ngắn gọn không tìm thấy sân đó, KHÔNG tự ý gợi ý sân khác trừ khi người dùng yêu cầu. "
     "Khi hỏi 'mở cửa đến mấy giờ', luôn ghi rõ cả giờ mở và giờ đóng cửa. "
     "Không tự in cột 'Khoảng cách: Không rõ' nếu không phải kết quả tìm sân gần nhất. "
@@ -391,9 +392,16 @@ def _is_cache_eligible_query(
 ) -> bool:
     """Allow L1/L2 cache on turn 1 AND on self-contained policy questions in multi-turn chat.
 
-    Strictly bypasses cache for greetings, strong SQL lookups, and context-dependent follow-ups.
+    Strictly bypasses cache for greetings, strong SQL lookups, router-forced SQL/guardrail turns,
+    and context-dependent follow-ups.
     """
     if _is_greeting(user_message) or _is_strong_sql_lookup(user_message):
+        return False
+    # Fast (<1ms) Layer-1 check so dynamic SQL lookups / RBAC phone refusals never hit Redis L2 cache
+    l1_probe = route_query(user_message, recent_history, enable_semantic_l2=False)
+    if l1_probe.direct_reply is not None or l1_probe.mode == "sql":
+        return False
+    if l1_probe.forced_tool is not None and l1_probe.forced_tool[0] != "search_knowledge":
         return False
     if not recent_history:
         return True
@@ -1320,10 +1328,9 @@ def _sanitize_sql_tool_args(
                     m_sp_d = _SPORT_TYPE_RE.search(user_message)
                     if m_sp_d:
                         cleaned["field_type"] = m_sp_d.group(1).lower()
-                # When checking a specific named venue against a budget, don't let max_price hide the venue
-                if named_v and re.search(
-                    r"ngân sách|vừa túi tiền|đủ tiền", user_message, re.IGNORECASE
-                ):
+                # When checking a specific named venue (e.g. 'Thế còn Sân Văn Phú thì sao?'),
+                # never let an inherited/hallucinated max_price hide the venue itself.
+                if named_v and cleaned.get("max_price") is not None:
                     cleaned.pop("max_price", None)
                 # Strip leading location/admin prefixes (e.g. 'ở Hà Nội', 'tại khu vực TP. Hà Nội', 'tai quan Cau Giay')
                 cur_kw = str(cleaned.get("keyword") or "").strip()
@@ -1365,6 +1372,10 @@ def _sanitize_sql_tool_args(
             if _VENUE_RULE_KW_RE.search(user_message):
                 cleaned["include_rules"] = True
             if re.search(
+                r"đắt nhất|giá cao nhất|cao nhất", user_message, re.IGNORECASE
+            ):
+                cleaned["sort_by"] = "price_desc"
+            elif re.search(
                 r"rẻ nhất|giá thấp nhất|thấp nhất", user_message, re.IGNORECASE
             ):
                 cleaned["sort_by"] = "price_asc"
@@ -1941,10 +1952,55 @@ def _run_chatbot_with_tracer(
             "sql_tables": [],
         }
 
+    full_session_history = (
+        [*overflow_history, *recent_history]
+        if overflow_history
+        else list(recent_history)
+    )
+    route_decision = route_query(
+        user_message,
+        full_session_history,
+        auth_context=auth_context,
+    )
+    logger.info(
+        "[Hybrid Router] layer=%s mode=%s memory=%s forced=%s conf=%.2f reason=%s",
+        route_decision.layer,
+        route_decision.mode,
+        route_decision.memory_mode,
+        route_decision.forced_tool[0] if route_decision.forced_tool else None,
+        route_decision.confidence,
+        route_decision.reason,
+    )
+
+    if route_decision.direct_reply is not None:
+        tracer.record_cache("BYPASS", 0.0, None)
+        tracer.set_outcome(route="direct", status="ok")
+        _record_history_turn(history, user_message, route_decision.direct_reply)
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return route_decision.direct_reply, {
+            "hit_type": "miss",
+            "latency_ms": latency_ms,
+            "similarity": None,
+            "tools_called": [],
+            "cache_written": False,
+            "prompt_eval_counts": [],
+            "sql_tables": [],
+        }
+
     lookup_similarity: float | None = None
     lookup_vec_bytes: bytes | None = None
     prechecked_miss = _PRECHECKED_CACHE_MISS_VAR.get()
-    if active_cache is not None and active_cache.enabled and is_cache_eligible:
+    allow_cache_lookup = (
+        active_cache is not None
+        and active_cache.enabled
+        and is_cache_eligible
+        and route_decision.mode != "sql"
+        and (
+            route_decision.forced_tool is None
+            or route_decision.forced_tool[0] == "search_knowledge"
+        )
+    )
+    if allow_cache_lookup:
         if prechecked_miss is not None:
             lookup_similarity = getattr(prechecked_miss, "similarity", None)
             lookup_vec_bytes = getattr(prechecked_miss, "query_vector_bytes", None)
@@ -1978,13 +2034,24 @@ def _run_chatbot_with_tracer(
     else:
         tracer.record_cache("BYPASS", 0.0, None)
 
-    route_hint = _detect_route_hint(user_message, recent_history)
+    legacy_route_hint = _detect_route_hint(user_message, recent_history)
+    route_hint = (
+        route_decision.mode
+        if route_decision.layer != "L3_llm"
+        else legacy_route_hint
+    )
     active_system_prompt = _build_system_prompt(route_hint, auth_context)
     lowered_msg = user_message.casefold()
     active_tools = get_tools_for_route(
         route_hint,
         auth_context,
-        include_nearest=bool(_NEAREST_FIELDS_RE.search(user_message)),
+        include_nearest=bool(
+            _NEAREST_FIELDS_RE.search(user_message)
+            or (
+                route_decision.forced_tool is not None
+                and route_decision.forced_tool[0] == "tim_san_gan_nhat"
+            )
+        ),
         include_customer=bool(
             _SELF_PROFILE_RE.search(user_message)
             or "khách hàng" in lowered_msg
@@ -2002,22 +2069,32 @@ def _run_chatbot_with_tracer(
     )
 
     is_summary_request = bool(re.search(r"\btóm tắt\b", user_message, re.IGNORECASE))
-    isolate_topic = (
-        bool(recent_history)
-        and not is_summary_request
-        and should_isolate_topic(user_message, is_self_contained=is_self_contained)
-    )
-    full_session_history = (
-        [*overflow_history, *recent_history]
-        if overflow_history
-        else list(recent_history)
-    )
+    if route_decision.layer != "L3_llm":
+        isolate_topic = (
+            bool(recent_history)
+            and not is_summary_request
+            and route_decision.memory_mode == "isolate"
+        )
+    else:
+        isolate_topic = (
+            bool(recent_history)
+            and not is_summary_request
+            and should_isolate_topic(user_message, is_self_contained=is_self_contained)
+        )
 
     if isolate_topic:
         # Layer #1 (Topic-Shift Isolation): standalone new-topic turns run with clean context
         # so unrelated prior turns never pollute tool selection or reasoning.
         session_summary = None
         working_memory_block = ""
+        effective_history = []
+    elif route_decision.memory_mode == "resolve_ordinal":
+        # Rewritten ordinal/anaphora turns already carry exact venue name(s) + forced SQL tool:
+        # keep compact working memory only, drop noisy raw turns to avoid cross-turn drift.
+        session_summary = None
+        working_memory_block = format_working_memory_prompt(
+            extract_working_memory(full_session_history)
+        )
         effective_history = []
     else:
         session_summary = (
@@ -2066,10 +2143,11 @@ def _run_chatbot_with_tracer(
             "(3) Kết thúc gọn gàng ngay sau mục đánh số cuối cùng (phần 5); TUYỆT ĐỐI KHÔNG viết thêm dòng kết luận, dòng dấu tích ✅ hay cảnh báo ⚠️ nào ở bên dưới."
         )
 
+    effective_user_prompt = route_decision.rewritten_query or user_message
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": final_system_prompt},
         *effective_history,
-        {"role": "user", "content": user_message},
+        {"role": "user", "content": effective_user_prompt},
     ]
     used_tool = False
     tools_called: list[str] = []
@@ -2082,6 +2160,54 @@ def _run_chatbot_with_tracer(
 
     web_table_mode = _WEB_TABLE_MODE_CTX.get()
     stream_cb = _STREAM_CALLBACK_CTX.get()
+
+    # #1 Hybrid Cascade L1/L2 Forced Tool Pre-execution (SQL or canonical RAG):
+    # Eliminates Step-1 tool-call drift AND cuts latency by skipping the redundant Step-1 LLM call.
+    if route_decision.forced_tool is not None and route_hint == "rag" and route_decision.forced_tool[0] == "search_knowledge":
+        ft_name, ft_args = route_decision.forced_tool
+        ft_args = dict(ft_args)
+        print(
+            f"[Hybrid Router -> {route_decision.layer}:{route_decision.reason}] "
+            f"{ft_name}({ft_args})"
+        )
+        raw_rag_ft = execute_tool(ft_name, ft_args, auth_context=auth_context)
+        tools_called.append(ft_name)
+        seen_tool_calls.add(_tool_call_signature(ft_name, ft_args))
+        clean_rag_ft, sources_ft, images_ft = _split_sources_and_images(raw_rag_ft)
+        knowledge_sources.extend(sources_ft)
+        knowledge_images.extend(images_ft)
+        if sources_ft or clean_rag_ft.strip() != RAG_EMPTY_MESSAGE:
+            context_chunks.append(clean_rag_ft)
+        used_tool = True
+        messages.append(_build_rag_followup_message(clean_rag_ft))
+    elif route_decision.forced_tool is not None and route_hint == "sql":
+        ft_name, ft_args = route_decision.forced_tool
+        ft_args = dict(ft_args)
+        print(
+            f"[Hybrid Router -> {route_decision.layer}:{route_decision.reason}] "
+            f"{ft_name}({ft_args})"
+        )
+        raw_ft_result = execute_tool(ft_name, ft_args, auth_context=auth_context)
+        if ft_name == "search_fields" and isinstance(ft_args, dict):
+            raw_ft_result = _narrow_exact_venue_rows(raw_ft_result, ft_args)
+        tools_called.append(ft_name)
+        seen_tool_calls.add(_tool_call_signature(ft_name, ft_args))
+        context_chunks.append(raw_ft_result)
+        sql_tables.extend(format_sql_tool_tables(ft_name, ft_args, raw_ft_result))
+        used_tool = True
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"Dưới đây là dữ liệu thực tế từ hệ thống ({ft_name}):\n\n{raw_ft_result}\n\n"
+                    "Hãy trả lời ĐÚNG và ĐẦY ĐỦ câu hỏi của khách CHỈ dựa trên dữ liệu JSON trên (và thông tin đã hỏi trong ngữ cảnh nếu khách yêu cầu so sánh giá với môn trước). "
+                    "Nếu JSON có `total_matching` (hoặc `count` >= 2), ghi ĐÚNG tổng số sân theo JSON (tuyệt đối không nói 'Có 1 sân' hay 'Tìm thấy 2 sân' khi JSON có nhiều sân hơn). "
+                    "Tuyệt đối KHÔNG bịa dịch vụ/tiện ích không có trong JSON (chỉ khi khách hỏi cụ thể một tiện ích mà JSON không ghi thì mới nói rõ hệ thống chưa có thông tin mục đó). "
+                    "Nếu JSON có `count: 0`, thông báo ngắn gọn không tìm thấy sân phù hợp và KHÔNG tự bịa sân khác. "
+                    "Không tự ghi mục 'Nguồn:'."
+                ),
+            }
+        )
 
     # #2 Parallel Hybrid Pre-route:
     # For compound queries with an explicit venue named in the current turn + general policy intent,
@@ -2435,6 +2561,11 @@ def _run_chatbot_with_tracer(
             final_answer = _append_sources(answer_with_images, knowledge_sources)
             clean_answer = _strip_sources_block(final_answer)
             _record_history_turn(history, user_message, final_answer)
+            remember_turn_sql_tables(
+                final_answer,
+                sql_tables,
+                fallback_venues=route_decision.resolved_venues,
+            )
 
             low_reply = clean_answer.lower()
             if sql_tables and (

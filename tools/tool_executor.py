@@ -408,10 +408,18 @@ def _handle_search_fields(
     }
     if total_matching > len(rows):
         payload["total_matching"] = total_matching
-    if str(sort_by or "").lower() == "price_asc" and rows:
+    sort_norm = str(sort_by or "").lower()
+    if sort_norm == "price_asc" and rows:
         top = rows[0]
         if top.get("GiaTheoGio") is not None:
             payload["cheapest_field"] = {
+                "TenSan": top.get("TenSan"),
+                "GiaTheoGio": top.get("GiaTheoGio"),
+            }
+    elif sort_norm == "price_desc" and rows:
+        top = rows[0]
+        if top.get("GiaTheoGio") is not None:
+            payload["most_expensive_field"] = {
                 "TenSan": top.get("TenSan"),
                 "GiaTheoGio": top.get("GiaTheoGio"),
             }
