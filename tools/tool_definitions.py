@@ -83,8 +83,8 @@ SEARCH_FIELDS_TOOL = {
                 },
                 "sort_by": {
                     "type": "string",
-                    "enum": ["price_asc"],
-                    "description": "Sắp xếp kết quả ('price_asc' khi hỏi sân rẻ nhất).",
+                    "enum": ["price_asc", "price_desc"],
+                    "description": "Sắp xếp kết quả ('price_asc' rẻ nhất, 'price_desc' đắt nhất).",
                 },
                 "limit": {
                     "type": "integer",

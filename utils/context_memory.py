@@ -22,10 +22,11 @@ logger = logging.getLogger(__name__)
 
 _HISTORY_DEPENDENT_RE = re.compile(
     r"(?:\btóm tắt\b|từ đầu|đã hỏi|lúc nãy|vừa hỏi|vừa rồi|ở trên|phía trên|"
-    r"trong\s+\d+\s+sân|hai sân|cả hai|2 sân|các sân đó|sân đó|sân này|sân kia|"
-    r"sân đầu tiên|sân thứ\s*\d+|sân cuối|phiếu đó|phiếu này|"
+    r"trong\s+\d+\s+sân|trong\s+danh\s+sách|hai sân|cả hai|2 sân|các sân đó|sân đó|sân này|sân kia|chỗ đó|quanh đó|"
+    r"sân đầu tiên|sân cuối|sân\s+(?:thứ|số)\s*(?:\d+|nhất|một|hai|ba|tư|bốn|năm)|"
+    r"\bsân\s+[1-5](?!\s*(?:người|lỗ|hố))\b|phiếu đó|phiếu này|"
     r"đủ tiền|vừa túi tiền|sân nào\s+(?:rẻ|đắt|gần|sớm|muộn|tốt|phù hợp)\s+hơn|"
-    r"^(?:vậy|thế|còn|nhưng|nếu vậy|thế còn|so sánh giúp|chênh lệch)\b|"
+    r"^(?:vậy|thế|còn|nhưng|nếu vậy|thế còn|so sánh giúp|chênh lệch|lọc giúp|à nhầm)\b|"
     r"ngân sách(?:\s+của\s+(?:mình|tôi|nhóm))?(?!\s*(?:tối đa|là|:)?\s*\d))",
     re.IGNORECASE,
 )

@@ -796,3 +796,34 @@ def test_server_stat_v2_hallucination_and_routing_fixes():
     assert len(trimmed[1]["content"]) <= ai_model._MAX_HISTORY_ASSISTANT_CHARS + 1
     assert ai_model.OLLAMA_NUM_CTX == num_ctx_before
     assert ai_model.OLLAMA_NUM_CTX >= 4096
+
+
+def test_sanitize_sql_tool_args_strips_location_prefixes() -> None:
+    cases = [
+        ("ở Hà Nội", "Hà Nội"),
+        ("tại thành phố Hà Nội", "Hà Nội"),
+        ("trong khu vực TP. Hà Nội", "Hà Nội"),
+        ("nằm ở gần quận Bắc Từ Liêm", "Bắc Từ Liêm"),
+        ("tai phuong Trung Liet", "Trung Liet"),
+        ("thuộc huyện Đông Anh", "Đông Anh"),
+        ("quanh Q. Thanh Xuân", "Thanh Xuân"),
+        ("gần thị xã Sơn Tây", "Sơn Tây"),
+        ("khu vực P. Dịch Vọng Hậu", "Dịch Vọng Hậu"),
+        ("ngoài tỉnh Bắc Ninh", "Bắc Ninh"),
+    ]
+    for raw_kw, expected in cases:
+        cleaned = ai_model._sanitize_sql_tool_args(
+            "search_fields",
+            {"mode": "fields", "keyword": raw_kw},
+            f"cho tôi các sân {raw_kw}",
+            [],
+        )
+        assert cleaned["keyword"] == expected, (raw_kw, cleaned)
+    # Multi-venue pipe-separated keywords stay intact
+    multi = ai_model._sanitize_sql_tool_args(
+        "search_fields",
+        {"mode": "fields", "keyword": "Sân Thủy Lợi|Sân bóng Triều Khúc"},
+        "so sánh",
+        [],
+    )
+    assert multi["keyword"] == "Sân Thủy Lợi|Sân bóng Triều Khúc"
