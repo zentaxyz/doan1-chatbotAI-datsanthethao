@@ -31,6 +31,7 @@ from ai_model import (
     MODEL as OLLAMA_MODEL,
     OLLAMA_KEEP_ALIVE,
     OLLAMA_NUM_CTX,
+    OLLAMA_THINK_MODE,
     _append_sources,
     _get_cache_scope,
     _is_cache_eligible_query,
@@ -790,6 +791,20 @@ class ChatResponse(BaseModel):
 @app.get("/")
 async def serve_frontend() -> FileResponse:
     return FileResponse(FRONTEND_PATH)
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    """Lightweight LAN health check endpoint."""
+    cache = get_hybrid_cache()
+    return {
+        "status": "ok",
+        "model": OLLAMA_MODEL,
+        "think_mode": OLLAMA_THINK_MODE,
+        "num_ctx": OLLAMA_NUM_CTX,
+        "cold_llm_max_concurrent": COLD_LLM_MAX_CONCURRENT,
+        "redis_enabled": bool(cache is not None and cache.enabled and not cache.circuit_open),
+    }
 
 
 @app.post("/api/auth/login", response_model=AuthStatusResponse)

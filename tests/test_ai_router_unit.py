@@ -810,6 +810,7 @@ def test_sanitize_sql_tool_args_strips_location_prefixes() -> None:
         ("gần thị xã Sơn Tây", "Sơn Tây"),
         ("khu vực P. Dịch Vọng Hậu", "Dịch Vọng Hậu"),
         ("ngoài tỉnh Bắc Ninh", "Bắc Ninh"),
+        ("Huy San Golf Long Bien", "Golf Long Bien"),
     ]
     for raw_kw, expected in cases:
         cleaned = ai_model._sanitize_sql_tool_args(

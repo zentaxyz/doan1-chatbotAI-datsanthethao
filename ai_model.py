@@ -51,11 +51,15 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
         return default
 
 
-MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct").strip() or "qwen3:4b-instruct"
+MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b").strip() or "qwen3.5:4b"
+OLLAMA_THINK_MODE = (os.getenv("OLLAMA_THINK_MODE", "off").strip().lower() or "off")
+if OLLAMA_THINK_MODE not in {"off", "selective", "on"}:
+    OLLAMA_THINK_MODE = "off"
 OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 5120, min_value=1024)
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "60m").strip() or "60m"
 OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 440, min_value=64)
 OLLAMA_NUM_PREDICT_HYBRID = _env_int("OLLAMA_NUM_PREDICT_HYBRID", 540, min_value=128)
+OLLAMA_NUM_PREDICT_THINK = _env_int("OLLAMA_NUM_PREDICT_THINK", 1024, min_value=256)
 OLLAMA_TIMEOUT_SECONDS = _env_int("OLLAMA_TIMEOUT_SECONDS", 60, min_value=5)
 MAX_HISTORY_TURNS = _env_int("MAX_HISTORY_TURNS", 6, min_value=1)
 
@@ -1374,15 +1378,19 @@ def _sanitize_sql_tool_args(
                     if stripped_kw and stripped_kw != cur_kw:
                         cleaned["keyword"] = stripped_kw
                         cur_kw = stripped_kw
-                # Strip unaccented 'san bong ' prefix so vi_unaccent matches 'Sân Bóng Long Biên'
+                # Strip unaccented verb + 'san ...' prefix (e.g. 'Huy San Golf Long Bien' -> 'Golf Long Bien')
                 if (
                     cur_kw
                     and _vietnamese_accent_ratio(cur_kw) < 0.04
-                    and cur_kw.lower().startswith("san ")
+                    and re.match(
+                        r"^(?:(?:huy|dat|xem|tim|gia|lich)\s+)?san\s+",
+                        cur_kw,
+                        flags=re.IGNORECASE,
+                    )
                 ):
                     cleaned["keyword"] = (
                         re.sub(
-                            r"^san\s+(?:(?:bong da|bong ro|bong|cau long|pickleball|tennis|boi)\s+)?",
+                            r"^(?:(?:huy|dat|xem|tim|gia|lich)\s+)?san\s+(?:(?:bong da|bong ro|bong|cau long|pickleball|tennis|boi)\s+)?",
                             "",
                             cur_kw,
                             flags=re.IGNORECASE,
@@ -1631,11 +1639,42 @@ _LEAKED_TOOL_NAME_RE = re.compile(
 )
 
 
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+
+
+def _should_enable_thinking(
+    route_hint: str,
+    *,
+    is_summary_request: bool,
+    user_message: str,
+    used_tool: bool,
+) -> bool:
+    """Resolve whether Ollama thinking mode should be enabled for the current LLM step."""
+    if OLLAMA_THINK_MODE == "on":
+        return True
+    if OLLAMA_THINK_MODE != "selective":
+        return False
+    # Selective thinking: enable on complex hybrid/summary/comparison/calculation turns
+    is_calc_or_compare = bool(
+        re.search(
+            r"so sánh|chênh lệch|chênh nhau|bao nhiêu tiền|đủ tiền|ngân sách|rẻ hơn|đắt hơn",
+            user_message,
+            re.IGNORECASE,
+        )
+    )
+    if is_summary_request or is_calc_or_compare:
+        return True
+    if not used_tool:
+        return False
+    return route_hint == "hybrid"
+
+
 def _sanitize_final_answer(raw_answer: str) -> str:
-    """Strip leaked internal tool names from user-facing replies."""
+    """Strip leaked internal tool names and defensive <think> tags from user-facing replies."""
     if not raw_answer:
         return raw_answer
-    return _LEAKED_TOOL_NAME_RE.sub("hệ thống tra cứu", raw_answer)
+    cleaned = _THINK_TAG_RE.sub("", raw_answer)
+    return _LEAKED_TOOL_NAME_RE.sub("hệ thống tra cứu", cleaned).strip()
 
 
 def _rewrite_corrupted_answer(raw_answer: str, context_text: str = "") -> str:
@@ -2350,13 +2389,23 @@ def _run_chatbot_with_tracer(
             user_query=user_message,
         )
         llm_started = time.perf_counter()
+        enable_think = _should_enable_thinking(
+            route_hint,
+            is_summary_request=is_summary_request,
+            user_message=user_message,
+            used_tool=used_tool,
+        )
         step_num_predict = (
             280
-            if is_pure_sql_table_turn
+            if is_pure_sql_table_turn and not enable_think
             else (
-                OLLAMA_NUM_PREDICT_HYBRID
-                if _classify_route(tools_called) == "hybrid"
-                else active_num_predict
+                OLLAMA_NUM_PREDICT_THINK
+                if enable_think
+                else (
+                    OLLAMA_NUM_PREDICT_HYBRID
+                    if _classify_route(tools_called) == "hybrid"
+                    else active_num_predict
+                )
             )
         )
         should_stream = bool(stream_cb is not None and used_tool)
@@ -2369,7 +2418,7 @@ def _run_chatbot_with_tracer(
                 "num_predict": step_num_predict,
             },
             "keep_alive": OLLAMA_KEEP_ALIVE,
-            "think": False,
+            "think": enable_think,
         }
         if active_tools and not should_stream:
             # Keep `tools=active_tools` constant across all steps so the system+tools
