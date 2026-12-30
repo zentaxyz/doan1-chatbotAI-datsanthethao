@@ -70,7 +70,7 @@ if ($tailscaleIp) {
     Write-Host "  - Tailscale:           Khong phat hien lenh 'tailscale' (xem IP 100.x.y.z trong Tailscale app)" -ForegroundColor Yellow
 }
 Write-Host ""
-Write-Host "[TIP] Neu may khac khong vao duoc, mo Windows Firewall cho TCP port $Port:" -ForegroundColor DarkGray
+Write-Host "[TIP] Neu may khac khong vao duoc, mo Windows Firewall cho TCP port ${Port}:" -ForegroundColor DarkGray
 Write-Host "      New-NetFirewallRule -DisplayName 'SportAI Web $Port' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow" -ForegroundColor DarkGray
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
