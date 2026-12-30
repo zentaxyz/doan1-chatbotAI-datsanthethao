@@ -22,7 +22,7 @@ $lanIps = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Select-Object -ExpandProperty IPAddress -Unique
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  ALObooking SportAI — LAN Server (1 Worker, 0.0.0.0:$Port)" -ForegroundColor Green
+Write-Host "  ALObooking SportAI - LAN Server (1 Worker, 0.0.0.0:$Port)" -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "Local  : http://127.0.0.1:$Port"
 foreach ($ip in $lanIps) {
