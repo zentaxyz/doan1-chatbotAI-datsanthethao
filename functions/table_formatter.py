@@ -7,18 +7,6 @@ from typing import Any
 
 from tabulate import tabulate
 
-_MONEY_KEYS = frozenset(
-    {
-        "GiaTheoGio",
-        "GiaVe",
-        "TongTien",
-        "TongDaThanhToan",
-        "TongTienHieuLuc",
-        "TongTienDaThanhToan",
-        "SoTien",
-    }
-)
-
 
 def _fmt_name_code(name: Any, code: Any) -> str | None:
     n = str(name or "").strip()
@@ -287,16 +275,33 @@ def _format_stats(item: dict[str, Any]) -> dict[str, Any] | None:
     return _build_table(title, ["Chỉ tiêu", "Giá trị"], rows, drop_empty_cols=False)
 
 
-def _format_owner_profile(item: dict[str, Any]) -> dict[str, Any] | None:
-    if not isinstance(item, dict) or not item:
+def _format_owner_profile(data: Any) -> dict[str, Any] | None:
+    if isinstance(data, list):
+        items = [x for x in data if isinstance(x, dict)]
+        if not items:
+            return None
+        columns = ["Mã chủ sân", "Họ tên", "Số điện thoại", "Email", "Mã số thuế (MST)", "Quyền"]
+        rows = [
+            [
+                item.get("MaChuSan"),
+                item.get("TenChuSan"),
+                item.get("SoDienThoai"),
+                item.get("Email"),
+                item.get("MST"),
+                item.get("Quyen"),
+            ]
+            for item in items
+        ]
+        return _build_table("Danh sách chủ sân", columns, rows)
+    if not isinstance(data, dict) or not data:
         return None
     fields = [
-        ("Mã chủ sân", item.get("MaChuSan")),
-        ("Họ tên", item.get("TenChuSan")),
-        ("Số điện thoại", item.get("SoDienThoai")),
-        ("Email", item.get("Email")),
-        ("Mã số thuế (MST)", item.get("MST")),
-        ("Quyền", item.get("Quyen")),
+        ("Mã chủ sân", data.get("MaChuSan")),
+        ("Họ tên", data.get("TenChuSan")),
+        ("Số điện thoại", data.get("SoDienThoai")),
+        ("Email", data.get("Email")),
+        ("Mã số thuế (MST)", data.get("MST")),
+        ("Quyền", data.get("Quyen")),
     ]
     rows = [[label, val] for label, val in fields if val not in (None, "")]
     return _build_table("Hồ sơ chủ sân", ["Thông tin", "Chi tiết"], rows, drop_empty_cols=False)
@@ -414,7 +419,7 @@ def format_sql_tool_tables(
 
     if tool_name == "get_owner_info":
         action = str(args.get("action") or "").strip().lower()
-        if action == "profile" and isinstance(data, dict):
+        if action == "profile" and isinstance(data, (dict, list)):
             tbl = _format_owner_profile(data)
             return [tbl] if tbl else []
         if action == "fields" and isinstance(data, list):

@@ -29,6 +29,9 @@ def _ai_readonly_authorizer(
     source: str | None,
 ) -> int:
     """Chặn tuyệt đối mọi thao tác ghi, bảng Admin và cột MatKhau (trên mọi bảng)."""
+    if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "data_version":
+        # Read-only pragma used internally by SQLite FTS5 virtual tables for index cache checks
+        return sqlite3.SQLITE_OK
     if action not in _AI_ALLOWED_ACTIONS:
         return sqlite3.SQLITE_DENY
     if action == sqlite3.SQLITE_READ:
@@ -346,12 +349,44 @@ def _ensure_coordinate_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN KinhDo REAL")
 
 
+def _rebuild_san_search_fts(conn: sqlite3.Connection) -> None:
+    """Create and populate SQLite FTS5 index ``san_search_fts`` from ``v_ai_san``."""
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS san_search_fts USING fts5("
+        "MaSan UNINDEXED, TenSan, Diachi, TenLoaiSan, DanhSachDichVu, SearchFolded, "
+        "tokenize='unicode61 remove_diacritics 2')"
+    )
+    conn.execute("DELETE FROM san_search_fts")
+    rows = conn.execute(
+        "SELECT MaSan, TenSan, Diachi, TenLoaiSan, DanhSachDichVu FROM v_ai_san"
+    ).fetchall()
+    conn.executemany(
+        "INSERT INTO san_search_fts (MaSan, TenSan, Diachi, TenLoaiSan, DanhSachDichVu, SearchFolded) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (
+                r["MaSan"],
+                r["TenSan"] or "",
+                r["Diachi"] or "",
+                r["TenLoaiSan"] or "",
+                r["DanhSachDichVu"] or "",
+                _vi_unaccent(
+                    f"{r['TenSan'] or ''} {r['Diachi'] or ''} {r['TenLoaiSan'] or ''} {r['DanhSachDichVu'] or ''}"
+                )
+                or "",
+            )
+            for r in rows
+        ],
+    )
+
+
 def init_ai_schema(db_path: str | Path | None = None) -> None:
-    """Khởi tạo bộ index và 11 AI readonly views (v_ai_*) một cách idempotent."""
+    """Khởi tạo bộ index, 11 AI readonly views (v_ai_*) và bảng FTS5 san_search_fts một cách idempotent."""
     conn = connect_sqlite(db_path)
     try:
         _ensure_coordinate_columns(conn)
         conn.executescript(AI_SCHEMA_SQL)
+        _rebuild_san_search_fts(conn)
         conn.commit()
     finally:
         conn.close()

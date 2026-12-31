@@ -207,8 +207,10 @@ _SQL_ROLE_GUIDES: dict[str, str] = {
         "Khi trả lời về phiếu đặt hoặc doanh thu, luôn nêu rõ đây chỉ là số liệu thuộc phạm vi sân của riêng bạn (không phải tổng thể hệ thống hay chủ sân khác)."
     ),
     "Admin": (
-        "Phạm vi dữ liệu (Quản trị — views: v_ai_san, v_ai_lich_ban, v_ai_phieu_dat, v_ai_khach_hang, v_ai_thong_ke_khach_hang): "
-        "`search_fields`, `get_bookings` (bỏ trống `customer_id` để xem toàn hệ thống), `search_customer`."
+        "Phạm vi dữ liệu (Quản trị toàn hệ thống — views: v_ai_san, v_ai_lich_ban, v_ai_phieu_dat, v_ai_khach_hang, v_ai_thong_ke_khach_hang, v_ai_chu_san, v_ai_san_chu_san, v_ai_phieu_dat_chu_san): "
+        "`search_fields`, `get_bookings` (bỏ trống `customer_id` để xem toàn hệ thống), `search_customer` (tra cứu mọi khách hàng), "
+        "`get_owner_info` (tra cứu mọi chủ sân: bỏ trống `ma_chu_san` với `action='profile'` để xem danh sách chủ sân, hoặc truyền `ma_chu_san` như `MCS01` để xem hồ sơ/sân/lịch đặt/doanh thu của chủ sân đó), "
+        "`tim_san_gan_nhat` (dùng `che_do='gan_nhau'` để tìm cụm sân gần nhau)."
     ),
 }
 
@@ -1554,11 +1556,6 @@ def _split_sources_and_images(
             if url.startswith("/static/guides/"):
                 images.append((title.strip() or "Ảnh hướng dẫn", url))
     return content, sources, images
-
-
-def _split_sources(tool_output: str) -> tuple[str, list[str]]:
-    content, sources, _ = _split_sources_and_images(tool_output)
-    return content, sources
 
 
 def _append_images(answer: str, images: list[tuple[str, str]]) -> str:

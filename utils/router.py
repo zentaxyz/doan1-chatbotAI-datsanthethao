@@ -987,7 +987,7 @@ def route_query(
         target_name = target["ten_san"]
         target_id = target["ma_san"] or target_name
         if has_avail:
-            target_date = rel_date or datetime.now(_VN_TZ).date().isoformat()
+            target_date = rel_date or (today or datetime.now(_VN_TZ).date()).isoformat()
             rewritten = f"Kiểm tra lịch trống của {target_name} ngày {target_date}: {text}"
             return RouteDecision(
                 mode="sql",
@@ -1060,7 +1060,7 @@ def route_query(
         if not has_inline_named_venue:
             if state.active_venue:
                 if has_avail or rel_date is not None:
-                    target_date = rel_date or datetime.now(_VN_TZ).date().isoformat()
+                    target_date = rel_date or (today or datetime.now(_VN_TZ).date()).isoformat()
                     rewritten = f"Kiểm tra lịch trống của {state.active_venue} ngày {target_date}: {text}"
                     return RouteDecision(
                         mode="sql",

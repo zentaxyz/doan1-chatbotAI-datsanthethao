@@ -827,3 +827,101 @@ def test_sanitize_sql_tool_args_strips_location_prefixes() -> None:
         [],
     )
     assert multi["keyword"] == "Sân Thủy Lợi|Sân bóng Triều Khúc"
+
+
+def test_admin_has_full_tool_access_while_owner_and_customer_stay_locked() -> None:
+    import json
+    from tools.tool_definitions import get_tools_for_route
+    from tools.tool_executor import execute_tool
+
+    admin_tools = {
+        t["function"]["name"]
+        for t in get_tools_for_route("hybrid", {"role": "admin"}, include_nearest=True)
+    }
+    assert admin_tools == {
+        "search_knowledge",
+        "search_fields",
+        "get_bookings",
+        "search_customer",
+        "get_owner_info",
+        "tim_san_gan_nhat",
+    }
+
+    # Admin can list owners and inspect specific owner stats
+    owners_res = json.loads(
+        execute_tool("get_owner_info", {"action": "profile", "limit": 5}, auth_context={"role": "admin"})
+    )
+    assert owners_res["ok"] is True
+    assert owners_res["count"] >= 1
+    first_oid = owners_res["data"][0]["MaChuSan"]
+    assert "Matkhau" not in owners_res["data"][0]
+
+    stats_res = json.loads(
+        execute_tool(
+            "get_owner_info",
+            {"action": "stats", "ma_chu_san": first_oid},
+            auth_context={"role": "admin"},
+        )
+    )
+    assert stats_res["ok"] is True
+
+    # Admin can run cluster nearest search ('gan_nhau') without customer GPS
+    cluster_res = json.loads(
+        execute_tool(
+            "tim_san_gan_nhat",
+            {"che_do": "gan_nhau", "limit": 3},
+            auth_context={"role": "admin"},
+        )
+    )
+    assert cluster_res["ok"] is True
+
+    # Owner is STILL strictly blocked from cross-owner queries
+    cross_res = json.loads(
+        execute_tool(
+            "get_owner_info",
+            {"action": "profile", "ma_chu_san": "MCS02"},
+            auth_context={"role": "chu_san", "ma_chu_san": "MCS01"},
+        )
+    )
+    assert cross_res["ok"] is False
+
+    # Customer is STILL strictly blocked from owner info
+    cust_res = json.loads(
+        execute_tool(
+            "get_owner_info",
+            {"action": "profile"},
+            auth_context={"role": "customer", "customer_id": "KH001"},
+        )
+    )
+    assert cust_res["ok"] is False
+
+    # 1) table_formatter renders Markdown table for Admin owner list (list[dict])
+    from functions.table_formatter import format_sql_tool_tables
+
+    owner_tables = format_sql_tool_tables(
+        "get_owner_info",
+        {"action": "profile"},
+        json.dumps(owners_res, ensure_ascii=False),
+    )
+    assert len(owner_tables) == 1
+    assert owner_tables[0]["title"] == "Danh sách chủ sân"
+    assert len(owner_tables[0]["rows"]) == owners_res["count"]
+
+    # 2) Admin can query owner stats/fields by owner NAME (auto-resolved to MaChuSan)
+    first_owner_name = owners_res["data"][0]["TenChuSan"]
+    by_name_res = json.loads(
+        execute_tool(
+            "get_owner_info",
+            {"action": "stats", "keyword": first_owner_name},
+            auth_context={"role": "admin"},
+        )
+    )
+    assert by_name_res["ok"] is True
+
+    # 3) SQLite FTS5 indexed search works for accented, unaccented, and multi-venue A|B queries
+    from functions.sql_queries import search_fields
+
+    fts_unaccented = search_fields(keyword="cau giay", field_type="cầu lông", limit=5)
+    assert len(fts_unaccented) >= 2
+    fts_multi = search_fields(keyword="Thủy Lợi|Triều Khúc", limit=5)
+    assert len(fts_multi) >= 2

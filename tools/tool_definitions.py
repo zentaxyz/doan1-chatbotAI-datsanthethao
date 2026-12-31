@@ -176,8 +176,9 @@ GET_OWNER_INFO_TOOL = {
     "function": {
         "name": "get_owner_info",
         "description": (
-            "Tra cứu dữ liệu nội bộ CHỦ SÂN đang đăng nhập: hồ sơ (`profile`), sân (`fields`), "
-            "lịch đặt (`bookings`), chi tiết phiếu (`detail`), doanh thu (`stats`)."
+            "Tra cứu dữ liệu CHỦ SÂN: hồ sơ/danh sách (`profile`), sân (`fields`), "
+            "lịch đặt (`bookings`), chi tiết phiếu (`detail`), doanh thu (`stats`). "
+            "Chủ sân bỏ trống `ma_chu_san`; Admin có thể truyền `ma_chu_san` (vd MCS01) hoặc bỏ trống `profile` để xem danh sách chủ sân."
         ),
         "parameters": {
             "type": "object",
@@ -187,7 +188,11 @@ GET_OWNER_INFO_TOOL = {
                     "enum": ["profile", "fields", "bookings", "detail", "stats"],
                     "description": "Chế độ tra cứu chủ sân.",
                 },
-                "keyword": {"type": "string", "description": "Lọc tên/địa chỉ sân."},
+                "ma_chu_san": {
+                    "type": "string",
+                    "description": "Mã chủ sân (CHỈ Admin được truyền, vd MCS01; Chủ sân bỏ trống).",
+                },
+                "keyword": {"type": "string", "description": "Lọc tên chủ sân, tên/địa chỉ sân."},
                 "field_id": {"type": "string", "description": "Lọc theo mã/tên sân."},
                 "booking_id": {
                     "type": "string",
@@ -282,7 +287,14 @@ def get_tools_for_route(
     if role in {"chu_san", "owner"}:
         sql_tools = [GET_OWNER_INFO_TOOL, SEARCH_FIELDS_TOOL]
     elif role == "admin":
-        sql_tools = [SEARCH_FIELDS_TOOL, GET_BOOKINGS_TOOL, SEARCH_CUSTOMER_TOOL]
+        sql_tools = [
+            SEARCH_FIELDS_TOOL,
+            GET_BOOKINGS_TOOL,
+            SEARCH_CUSTOMER_TOOL,
+            GET_OWNER_INFO_TOOL,
+        ]
+        if include_nearest:
+            sql_tools.append(TIM_SAN_GAN_NHAT_TOOL)
     elif role == "customer":
         sql_tools = [SEARCH_FIELDS_TOOL, GET_BOOKINGS_TOOL]
         if include_customer:

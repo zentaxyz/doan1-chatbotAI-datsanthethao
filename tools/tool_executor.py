@@ -43,6 +43,7 @@ from functions.sql_queries import (
     get_system_bookings,
     get_upcoming_events,
     list_field_types,
+    list_owners,
     search_customer,
     search_fields,
 )
@@ -58,7 +59,6 @@ SOURCES_DELIMITER = "\n\n__SOURCES__\n"
 IMAGES_DELIMITER = "\n\n__IMAGES__\n"
 
 VALID_ROLES = {"customer", "chu_san", "admin"}
-PRIVILEGED_ROLES = {"admin"}
 VALID_BOOKING_ACTIONS = {"history", "detail", "stats", "availability"}
 VALID_FIELD_MODES = {"fields", "field_types", "passes", "events"}
 VALID_OWNER_ACTIONS = {"profile", "fields", "bookings", "detail", "stats"}
@@ -683,31 +683,36 @@ def _handle_get_owner_info(
     auth_context: dict[str, Any] | None = None,
     db_path: str | Path | None = None,
 ) -> str:
-    """Strictly scoped owner tool: always resolves ``MaChuSan`` from backend ``auth_context``."""
+    """Owner tool: strictly self-scoped for ``chu_san``; full read access for ``admin``."""
     auth = _extract_auth(auth_context)
-    if auth is None or auth[0] != "chu_san" or not auth[1]:
+    if auth is None or auth[0] not in {"chu_san", "admin"}:
         return _json_error("Bạn không có quyền truy cập thông tin nội bộ của chủ sân.")
-    current_owner_id = auth[1]
+    role, actor_id = auth
+    is_admin = role == "admin"
 
-    # Never allow LLM to pass or override ma_chu_san / owner_id
-    if "ma_chu_san" in args or "owner_id" in args:
-        return _json_error(
-            "Bạn chỉ có quyền xem thông tin và doanh thu thuộc phạm vi chủ sân của chính mình."
-        )
+    if not is_admin:
+        if not actor_id:
+            return _json_error("Bạn không có quyền truy cập thông tin nội bộ của chủ sân.")
+        # Never allow LLM to pass or override ma_chu_san / owner_id for non-admin owners
+        if "ma_chu_san" in args or "owner_id" in args:
+            return _json_error(
+                "Bạn chỉ có quyền xem thông tin và doanh thu thuộc phạm vi chủ sân của chính mình."
+            )
 
-    _reject_unknown_args(
-        args,
-        {
-            "action",
-            "keyword",
-            "field_id",
-            "booking_id",
-            "status",
-            "date_from",
-            "date_to",
-            "limit",
-        },
-    )
+    allowed_args = {
+        "action",
+        "keyword",
+        "field_id",
+        "booking_id",
+        "status",
+        "date_from",
+        "date_to",
+        "limit",
+    }
+    if is_admin:
+        allowed_args.update({"ma_chu_san", "owner_id"})
+    _reject_unknown_args(args, allowed_args)
+
     action = (_clean_str(args.get("action"), field_name="action") or "").lower()
     if action not in VALID_OWNER_ACTIONS:
         return _json_error(
@@ -723,13 +728,43 @@ def _handle_get_owner_info(
     if date_from and date_to and date_from > date_to:
         return _json_error("Tham số 'date_from' không được lớn hơn 'date_to'.")
 
-    for text_val in (keyword, field_id):
-        if text_val:
-            for match in _OWNER_CODE_RE.finditer(text_val):
-                if match.group(1).upper() != current_owner_id:
-                    return _json_error(
-                        "Bạn chỉ có quyền xem thông tin và doanh thu thuộc phạm vi chủ sân của chính mình."
+    current_owner_id: str | None = actor_id if not is_admin else None
+    if is_admin:
+        raw_oid = _clean_str(
+            args.get("ma_chu_san") or args.get("owner_id"),
+            field_name="ma_chu_san",
+            max_len=32,
+        )
+        if raw_oid:
+            current_owner_id = raw_oid.upper()
+        elif keyword:
+            m_oid = _OWNER_CODE_RE.search(keyword)
+            if m_oid:
+                current_owner_id = m_oid.group(1).upper()
+                if keyword.strip().upper() == current_owner_id:
+                    keyword = None
+            elif action in {"fields", "bookings", "stats"}:
+                # Allow Admin to query owner fields/bookings/revenue by owner name (e.g. 'Minh Anh')
+                matched_owners = list_owners(keyword=keyword, limit=5, db_path=db_path)
+                if len(matched_owners) == 1:
+                    current_owner_id = str(matched_owners[0]["MaChuSan"]).upper()
+                    keyword = None
+                elif len(matched_owners) > 1:
+                    choices = ", ".join(
+                        f"{o.get('TenChuSan')} ({o.get('MaChuSan')})" for o in matched_owners
                     )
+                    return _json_error(
+                        f"Tìm thấy nhiều chủ sân khớp '{keyword}': {choices}. "
+                        "Vui lòng chỉ định rõ 'ma_chu_san'."
+                    )
+    else:
+        for text_val in (keyword, field_id):
+            if text_val:
+                for match in _OWNER_CODE_RE.finditer(text_val):
+                    if match.group(1).upper() != current_owner_id:
+                        return _json_error(
+                            "Bạn chỉ có quyền xem thông tin và doanh thu thuộc phạm vi chủ sân của chính mình."
+                        )
 
     limit = _parse_int(
         args.get("limit"),
@@ -741,8 +776,16 @@ def _handle_get_owner_info(
     )
 
     if action == "profile":
+        if is_admin and not current_owner_id:
+            owners = list_owners(
+                keyword=keyword,
+                limit=limit or DEFAULT_LIMIT,
+                db_path=db_path,
+            )
+            return _json_ok(owners, len(owners))
+        assert current_owner_id is not None
         verified = _VERIFIED_WEB_SESSION_VAR.get()
-        if verified == ("chu_san", current_owner_id):
+        if not is_admin and verified == ("chu_san", current_owner_id):
             cached = get_user_profile_cache("chu_san", current_owner_id)
             if cached is not None:
                 return _json_ok(cached, 1)
@@ -750,10 +793,22 @@ def _handle_get_owner_info(
         if profile is None:
             return _json_error("Không tìm thấy hồ sơ chủ sân.")
         safe_profile = sanitize_profile_payload("chu_san", profile) or profile
-        if verified == ("chu_san", current_owner_id):
+        if not is_admin and verified == ("chu_san", current_owner_id):
             set_user_profile_cache("chu_san", current_owner_id, safe_profile)
         return _json_ok(safe_profile, 1)
 
+    if is_admin and not current_owner_id:
+        if action == "detail" and booking_id:
+            detail = get_booking_details(booking_id=booking_id, db_path=db_path)
+            if detail is None:
+                return _json_error("Không tìm thấy phiếu đặt sân.")
+            return _json_ok(detail, 1)
+        return _json_error(
+            "Vui lòng cung cấp 'ma_chu_san' (vd MCS01) để xem sân, lịch đặt hoặc doanh thu của một chủ sân cụ thể; "
+            "hoặc dùng action='profile' để xem danh sách chủ sân."
+        )
+
+    assert current_owner_id is not None
     if action == "fields":
         rows = get_owner_fields(
             owner_id=current_owner_id,
@@ -826,7 +881,13 @@ def _handle_tim_san_gan_nhat(
             "Vui lòng đăng nhập tài khoản khách hàng để tìm sân gần vị trí của bạn."
         )
     role, current_cid = auth
-    if role != "customer" or not current_cid:
+    if role == "admin":
+        che_do_pre = (_clean_str(args.get("che_do"), field_name="che_do") or "gan_nhau").lower()
+        if che_do_pre == "gan_toi":
+            return _json_error(
+                "Tài khoản Admin không có tọa độ cá nhân; vui lòng dùng chế độ tìm cụm sân gần nhau ('gan_nhau') hoặc tìm theo quận/khu vực."
+            )
+    elif role != "customer" or not current_cid:
         return _json_error(
             "Tính năng tìm sân gần vị trí của tôi chỉ áp dụng cho tài khoản khách hàng đã đăng nhập."
         )

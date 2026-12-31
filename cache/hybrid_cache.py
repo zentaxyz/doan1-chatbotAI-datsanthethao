@@ -92,39 +92,6 @@ def _parse_sources(raw: Any) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def _parse_ft_search_top1(response: Any) -> tuple[str | None, dict[str, str]] | None:
-    """Parse top-1 ``(doc_key, fields)`` from Redis ``FT.SEARCH`` (supports RESP2 and RESP3)."""
-    if not response:
-        return None
-
-    # RESP3 dict format: {b"total_results": 1, b"results": [{b"id": ..., b"extra_attributes": {...}}]}
-    if isinstance(response, dict):
-        results = response.get(b"results") or response.get("results") or []
-        if not results:
-            return None
-        first = results[0]
-        doc_key = _decode_str(first.get(b"id") or first.get("id") or "") or None
-        attrs = first.get(b"extra_attributes") or first.get("extra_attributes") or {}
-        if isinstance(attrs, dict):
-            return doc_key, {_decode_str(k): _decode_str(v) for k, v in attrs.items()}
-        return None
-
-    # RESP2 list format: [total_count, doc_key, [field1, val1, field2, val2, ...]]
-    if isinstance(response, (list, tuple)):
-        if len(response) < 3 or int(response[0]) < 1:
-            return None
-        doc_key = _decode_str(response[1]) or None
-        raw_fields = response[2]
-        if isinstance(raw_fields, dict):
-            return doc_key, {_decode_str(k): _decode_str(v) for k, v in raw_fields.items()}
-        if isinstance(raw_fields, (list, tuple)):
-            parsed: dict[str, str] = {}
-            for i in range(0, len(raw_fields) - 1, 2):
-                parsed[_decode_str(raw_fields[i])] = _decode_str(raw_fields[i + 1])
-            return (doc_key, parsed) if parsed else None
-    return None
-
-
 def _parse_ft_search_topk(
     response: Any,
 ) -> list[tuple[str | None, dict[str, str]]]:
@@ -380,11 +347,6 @@ class HybridResponseCache:
             "circuit_skips": int(snap["circuit_skips"]),
             "invalidations": int(snap["invalidations"]),
         }
-
-    def reset_circuit(self) -> None:
-        """Manually close the circuit breaker (useful in tests or recovery hooks)."""
-        with self._circuit_lock:
-            self._circuit_open_until = 0.0
 
     def _handle_redis_error(self, op: str, exc: redis.RedisError) -> None:
         self._inc_stat("errors")

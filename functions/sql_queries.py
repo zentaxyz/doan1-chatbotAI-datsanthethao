@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import sqlite3
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -163,8 +164,39 @@ def search_fields(
     params.append(safe_limit)
 
     with ai_readonly_connection(db_path) as conn:
-        rows = conn.execute(sql, params).fetchall()
-        # Accent-insensitive fallback ONLY when primary accented LIKE returns 0 rows
+        rows: list[Any] = []
+        # Fast indexed SQLite FTS5 path when keyword is non-code text and san_search_fts exists
+        has_field_code_part = bool(
+            kw and any(_FIELD_CODE_RE.match(p.strip()) for p in kw.split("|") if p.strip())
+        )
+        if kw and not has_field_code_part:
+            fts_expr = _build_fts5_match_expr(kw)
+            if fts_expr:
+                try:
+                    fts_conditions, fts_params = _build_search_fields_where(
+                        kw=None, ftype=ftype, max_price=max_price, st=st
+                    )
+                    fts_conditions.insert(
+                        0,
+                        "MaSan IN (SELECT MaSan FROM san_search_fts WHERE san_search_fts MATCH ?)",
+                    )
+                    fts_params.insert(0, fts_expr)
+                    fts_where = f" WHERE {' AND '.join(fts_conditions)}"
+                    fts_sql = (
+                        "SELECT MaSan, TenSan, TenLoaiSan, Diachi, GioBatDau, GioKetThuc, "
+                        "GiaTheoGio, SoLienHe, TenTrangThai, DanhSachDichVu, TomTatVeThang, "
+                        "COUNT(*) OVER() AS _TotalMatching "
+                        f"FROM v_ai_san{fts_where} "
+                        f"{order_sql}"
+                        "LIMIT ?"
+                    )
+                    fts_params.append(safe_limit)
+                    rows = conn.execute(fts_sql, fts_params).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+        if not rows:
+            rows = conn.execute(sql, params).fetchall()
+        # Accent-insensitive LIKE fallback ONLY when both FTS5 and primary accented LIKE return 0 rows
         if not rows and kw:
             fb_conditions, fb_params = _build_search_fields_where(
                 kw=kw, ftype=ftype, max_price=max_price, st=st, unaccent=True
@@ -233,6 +265,28 @@ def search_fields(
                 item["SuKien"] = combined[:MAX_EVENTS_PER_FIELD]
 
     return fields
+
+
+def _build_fts5_match_expr(kw: str) -> str | None:
+    """Build a safe, injection-proof SQLite FTS5 phrase MATCH expression supporting ``A|B`` OR queries."""
+    from database import _vi_unaccent
+
+    parts = [p.strip() for p in kw.split("|") if p.strip()]
+    if not parts:
+        return None
+    or_clauses: list[str] = []
+    for part in parts:
+        folded = _vi_unaccent(part) or ""
+        # Keep only alphanumeric word tokens (strips quotes, operators, punctuation safely)
+        tokens = re.findall(r"[a-z0-9]+", folded)
+        if not tokens:
+            continue
+        # Phrase match inside SearchFolded so 'cau giay' matches 'Cầu Giấy', NOT 'cầu lông' + 'thuê giày'
+        phrase = " ".join(tokens)
+        or_clauses.append(f'SearchFolded:"{phrase}"*')
+    if not or_clauses:
+        return None
+    return " OR ".join(or_clauses)
 
 
 def _build_search_fields_where(
@@ -906,6 +960,38 @@ def get_system_booking_statistics(
 # --------------------------------------------------------------------------- #
 # Owner (ChuSan) Strictly-Scoped Read-Only Queries (Always WHERE MaChuSan = ?)
 # --------------------------------------------------------------------------- #
+def list_owners(
+    keyword: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return safe list of field owners from ``v_ai_chu_san`` (for Admin queries only)."""
+    safe_limit = _clamp_limit(limit)
+    kw = _clean_text(keyword)
+    conditions: list[str] = []
+    params: list[Any] = []
+    if kw:
+        pat = _like_pattern(kw)
+        conditions.append(
+            "(MaChuSan = ? OR vi_lower(COALESCE(TenChuSan, '')) LIKE ? ESCAPE '\\' "
+            "OR vi_lower(COALESCE(Email, '')) LIKE ? ESCAPE '\\' "
+            "OR COALESCE(SoDienThoai, '') LIKE ? ESCAPE '\\' "
+            "OR COALESCE(MST, '') LIKE ? ESCAPE '\\')"
+        )
+        params.extend([kw.upper(), pat, pat, pat, pat])
+    where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = (
+        "SELECT MaChuSan, TenChuSan, SoDienThoai, Email, MST, Quyen "
+        f"FROM v_ai_chu_san{where_sql} "
+        "ORDER BY MaChuSan ASC "
+        "LIMIT ?"
+    )
+    params.append(safe_limit)
+    with ai_readonly_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_compact_dict(dict(r)) for r in rows]
+
+
 def get_owner_profile(
     owner_id: str,
     db_path: str | Path | None = None,
@@ -1164,7 +1250,7 @@ def _parse_close_hhmm(value: str | None, open_minutes: int | None = None) -> int
 
 
 def find_nearest_fields(
-    customer_id: str,
+    customer_id: str | None,
     dich_vu: str | None = None,
     loai_san: str | None = None,
     ngay: str | None = None,
@@ -1187,7 +1273,7 @@ def find_nearest_fields(
     if mode not in {"gan_toi", "gan_nhau"}:
         mode = "gan_toi"
     cid = _clean_text(customer_id)
-    if not cid:
+    if not cid and mode != "gan_nhau":
         raise ValueError("Yêu cầu mã khách hàng đã đăng nhập để tìm sân gần nhất.")
 
     safe_limit = _clamp_limit(limit, default=DEFAULT_LIMIT, maximum=MAX_LIMIT)
@@ -1259,19 +1345,22 @@ def find_nearest_fields(
         f"FROM v_ai_san s WHERE {' AND '.join(conditions)}"
     )
 
+    cust_lat: float | None = None
+    cust_lon: float | None = None
     with ai_readonly_connection(db_path) as conn:
-        cust_row = conn.execute(
-            "SELECT MaKhach, TenKhach, Diachi, ViDo, KinhDo "
-            "FROM v_ai_khach_hang WHERE MaKhach = ? LIMIT 1",
-            (cid.upper(),),
-        ).fetchone()
-        if cust_row is None:
-            raise ValueError("Không tìm thấy hồ sơ khách hàng đang đăng nhập.")
-        if cust_row["ViDo"] is None or cust_row["KinhDo"] is None:
-            raise ValueError("Tài khoản khách hàng hiện chưa có tọa độ địa chỉ để tính khoảng cách.")
+        if cid:
+            cust_row = conn.execute(
+                "SELECT MaKhach, TenKhach, Diachi, ViDo, KinhDo "
+                "FROM v_ai_khach_hang WHERE MaKhach = ? LIMIT 1",
+                (cid.upper(),),
+            ).fetchone()
+            if cust_row is None:
+                raise ValueError("Không tìm thấy hồ sơ khách hàng đang đăng nhập.")
+            if cust_row["ViDo"] is None or cust_row["KinhDo"] is None:
+                raise ValueError("Tài khoản khách hàng hiện chưa có tọa độ địa chỉ để tính khoảng cách.")
 
-        cust_lat = float(cust_row["ViDo"])
-        cust_lon = float(cust_row["KinhDo"])
+            cust_lat = float(cust_row["ViDo"])
+            cust_lon = float(cust_row["KinhDo"])
 
         candidate_rows = conn.execute(fields_sql, params).fetchall()
         if not candidate_rows:
@@ -1346,34 +1435,33 @@ def find_nearest_fields(
                 dist_label = "Cùng khu vực (< 1 km)"
             else:
                 dist_label = f"{dist_km:.2f} km từ sân tâm"
-            cust_dist_km = haversine_km(
-                cust_lat, cust_lon, float(item["ViDo"]), float(item["KinhDo"])
-            )
-            cust_dist_label = (
-                "Cùng khu vực (< 1 km)"
-                if cust_dist_km == 0.0
-                else f"{cust_dist_km:.2f} km"
-            )
-            results.append(
-                {
-                    "MaSan": item["MaSan"],
-                    "TenSan": item["TenSan"],
-                    "TenLoaiSan": item["TenLoaiSan"],
-                    "Diachi": item.get("Diachi") or item.get("DiaChi"),
-                    "GioBatDau": item["GioBatDau"],
-                    "GioKetThuc": item["GioKetThuc"],
-                    "GiaTheoGio": item["GiaTheoGio"],
-                    "SoLienHe": item["SoLienHe"],
-                    "DanhSachDichVu": item["DanhSachDichVu"],
-                    "KhoangCachKm": dist_km,
-                    "KhoangCach": dist_label,
-                    "KhoangCachTuKhachKm": cust_dist_km,
-                    "KhoangCachTuKhach": cust_dist_label,
-                    "SanTamCum": best_anchor_name,
-                    "NgayKiemTra": target_date,
-                    "KhungGioKiemTra": window_label,
-                }
-            )
+            row_out: dict[str, Any] = {
+                "MaSan": item["MaSan"],
+                "TenSan": item["TenSan"],
+                "TenLoaiSan": item["TenLoaiSan"],
+                "Diachi": item.get("Diachi") or item.get("DiaChi"),
+                "GioBatDau": item["GioBatDau"],
+                "GioKetThuc": item["GioKetThuc"],
+                "GiaTheoGio": item["GiaTheoGio"],
+                "SoLienHe": item["SoLienHe"],
+                "DanhSachDichVu": item["DanhSachDichVu"],
+                "KhoangCachKm": dist_km,
+                "KhoangCach": dist_label,
+                "SanTamCum": best_anchor_name,
+                "NgayKiemTra": target_date,
+                "KhungGioKiemTra": window_label,
+            }
+            if cust_lat is not None and cust_lon is not None:
+                cust_dist_km = haversine_km(
+                    cust_lat, cust_lon, float(item["ViDo"]), float(item["KinhDo"])
+                )
+                row_out["KhoangCachTuKhachKm"] = cust_dist_km
+                row_out["KhoangCachTuKhach"] = (
+                    "Cùng khu vực (< 1 km)"
+                    if cust_dist_km == 0.0
+                    else f"{cust_dist_km:.2f} km"
+                )
+            results.append(row_out)
         return results
 
     ranked: list[tuple[float, str, dict[str, Any]]] = []
